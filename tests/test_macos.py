@@ -3,7 +3,7 @@
 import ctypes
 import unittest
 
-from switchers.macos import NativeInputSources, _CarbonAPI, _carbon_modifiers
+from switchers.macos import KeyTranslation, NativeInputSources, _CarbonAPI, _carbon_modifiers
 
 
 EN = 'com.apple.keylayout.US'
@@ -48,6 +48,10 @@ class FakeCarbonAPI:
     def select_source(self, source):
         self.selections.append(source)
         return self.status
+
+    def translate_event(self, source, vk, modifiers, dead_state=0):
+        self.translations.append((source, vk, modifiers, dead_state))
+        return KeyTranslation('ê', 0x10000)
 
     def translate(self, source, vk, modifiers):
         self.translations.append((source, vk, modifiers))
@@ -129,7 +133,8 @@ class NativeInputSourcesTests(unittest.TestCase):
         self.on_main = False
         calls = [self.backend.get_current_layout_id,
                  lambda: self.backend.select(FR),
-                 lambda: self.backend.translate_key(FR, 44, 0), self.backend.close]
+                 lambda: self.backend.translate_key(FR, 44, 0),
+                 lambda: self.backend.translate_key_event(FR, 14, 0, 1), self.backend.close]
         for call in calls:
             with self.subTest(call=call):
                 with self.assertRaisesRegex(RuntimeError, 'main thread'):
@@ -153,6 +158,19 @@ class NativeInputSourcesTests(unittest.TestCase):
         self.assertEqual(self.backend.translate_key(FR, 44, (1 << 17) | (1 << 19)), 'é')
         self.assertEqual(self.api.translations, [(12, 44, 10)])
         self.assertEqual(self.api.selections, [])
+
+    def test_event_translation_preserves_layout_modifiers_and_opaque_state(self):
+        self.assertEqual(self.backend.translate_key_event(FR, 14, 1 << 17, 1),
+                         KeyTranslation('ê', 0x10000))
+        self.assertEqual(self.api.translations, [(12, 14, 2, 1)])
+        self.assertEqual(self.api.selections, [])
+
+    def test_event_translation_rejects_unknown_layout_key_or_state(self):
+        for layout, vk, state in [('unknown', 14, 0), (FR, -1, 0),
+                                  (FR, 65536, 0), (FR, 14, -1), (FR, 14, 1 << 32)]:
+            with self.subTest(layout=layout, vk=vk, state=state):
+                self.assertIsNone(self.backend.translate_key_event(layout, vk, 0, state))
+        self.assertEqual(self.api.translations, [])
 
     def test_translation_of_unknown_layout_or_invalid_key_is_unavailable(self):
         for layout, vk in [('unknown', 44), (EN, -1), (EN, 65536)]:
@@ -203,6 +221,46 @@ class NativeTranslationBufferTests(unittest.TestCase):
                     return 0
                 api._translate = translate
                 self.assertEqual(api.translate(11, 44, 2), text)
+
+    def test_stateful_translation_preserves_dead_key_and_composed_result(self):
+        api = _CarbonAPI.__new__(_CarbonAPI)
+        api._layout_data_key = object()
+        api._property = lambda *_: 7
+        api._data_bytes = lambda _: 8
+        api._keyboard_type = lambda: 40
+        def translate(layout, vk, action, modifiers, keyboard, options,
+                      dead_state, maximum, actual, output):
+            self.assertEqual(options, 0)
+            state = ctypes.cast(dead_state, ctypes.POINTER(ctypes.c_uint32))
+            count = ctypes.cast(actual, ctypes.POINTER(ctypes.c_ulong))
+            if vk == 33:
+                self.assertEqual(state[0], 0)
+                state[0], count[0] = 1, 0
+            else:
+                self.assertEqual((vk, state[0]), (14, 1))
+                output[0] = ord('ê')
+                state[0], count[0] = 0x10000, 1
+            return 0
+        api._translate = translate
+        accent = api.translate_event(11, 33, 0)
+        self.assertEqual(accent, KeyTranslation('', 1))
+        self.assertEqual(api.translate_event(11, 14, 0, accent.dead_state),
+                         KeyTranslation('ê', 0x10000))
+
+    def test_stateful_translation_rejects_failed_or_invalid_native_output(self):
+        api = _CarbonAPI.__new__(_CarbonAPI)
+        api._layout_data_key = object()
+        api._property = lambda *_: 7
+        api._data_bytes = lambda _: 8
+        api._keyboard_type = lambda: 40
+        for status, count, state in [(-50, 0, 1), (0, 256, 1), (0, 0, 0)]:
+            with self.subTest(status=status, count=count, state=state):
+                def translate(*args):
+                    ctypes.cast(args[6], ctypes.POINTER(ctypes.c_uint32))[0] = state
+                    ctypes.cast(args[8], ctypes.POINTER(ctypes.c_ulong))[0] = count
+                    return status
+                api._translate = translate
+                self.assertIsNone(api.translate_event(11, 33, 0))
 
     def test_missing_unicode_layout_data_is_unavailable(self):
         api = _CarbonAPI.__new__(_CarbonAPI)

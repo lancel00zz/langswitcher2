@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from switchers.keyboard import KeyboardSwitcher
+from switchers.macos import KeyTranslation
 
 LAYOUTS = {'en': ('com.apple.keylayout.US', 'US'),
            'fr': ('com.apple.keylayout.Canadian-CSA', 'FR')}
@@ -23,6 +24,15 @@ class NativeSwitcherTests(unittest.TestCase):
         self.native.translate_key.return_value = 'é'
         self.assertEqual(self.switcher.translate_key(44, 0, 'fr'), 'é')
         self.native.translate_key.assert_called_once_with(LAYOUTS['fr'][0], 44, 0)
+
+    def test_event_translation_delegates_state_without_selecting_a_layout(self):
+        self.native.translate_key_event.return_value = KeyTranslation('ê', 0x10000)
+        self.assertEqual(self.switcher.translate_key_event(14, 0, 'fr', 1),
+                         KeyTranslation('ê', 0x10000))
+        self.native.translate_key_event.assert_called_once_with(LAYOUTS['fr'][0], 14, 0, 1)
+        self.native.select.assert_not_called()
+        self.assertIsNone(self.switcher.translate_key_event(14, 0, 'unknown', 1))
+        self.assertEqual(self.native.translate_key_event.call_count, 1)
 
     def test_failed_selection_does_not_change_cached_language(self):
         self.native.get_current_layout_id.return_value = LAYOUTS['en'][0]

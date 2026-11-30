@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 from pynput import keyboard
 from config import Config
 from ui.menubar import LangSwitcherApp
+from keyboard_events import SUPPRESS_EVENT
+from switchers.macos import KeyTranslation
 from keyboard_access import AccessReport, KeyboardAccessError
 
 
@@ -34,6 +36,9 @@ class RuntimeTests(unittest.TestCase):
         self.app._state_lock = threading.RLock()
         self.app._shortcut_keys_down = set()
         self.app._pending_correction = None
+        self.app._pending_accent = None
+        self.app._suppressed_keyups = set()
+        self.app._accent_context = Mock(return_value=(123, 0, 0, 0))
         self.now = [10.0]
         clock = patch('ui.menubar.time.monotonic', lambda: self.now[0])
         clock.start()
@@ -194,6 +199,129 @@ class RuntimeTests(unittest.TestCase):
         self.app.keyboard_switcher.toggle.assert_called_once_with('en', ['en', 'fr'])
         self.app._layout_overlay.show_language.assert_called_once_with('fr')
 
+    def arm_accent(self, shifted=False):
+        actual = self.setup_virtual_layouts()
+        def translate(vk, flags, lang, dead_state=0):
+            if not dead_state:
+                return KeyTranslation('', 2 if flags & Quartz.kCGEventFlagMaskShift else 1)
+            if vk == 33:
+                return KeyTranslation('^', 0x10000)
+            if vk == 49:
+                return KeyTranslation('^', 0x10000)
+            if vk == 14:
+                upper = bool(flags & Quartz.kCGEventFlagMaskShift)
+                return KeyTranslation(('Ë' if upper else 'ë') if dead_state == 2
+                                      else ('Ê' if upper else 'ê'), dead_state << 16)
+            return KeyTranslation('^q', 0x10000)
+        self.app.keyboard_switcher.translate_key_event.side_effect = translate
+        for vk, text in ((33, '['), (51, '')):
+            self.app._intercept_event(Quartz.kCGEventKeyDown, self.raw_key(vk, text))
+        self.app.keyboard_switcher.toggle.assert_not_called()
+        result = self.app._intercept_event(Quartz.kCGEventKeyDown, self.raw_key(
+            33, '{' if shifted else '[', flags=Quartz.kCGEventFlagMaskShift if shifted else 0))
+        self.assertIs(result, SUPPRESS_EVENT)
+        self.assertEqual(self.app.current_lang, 'fr')
+        self.app._layout_overlay.show_language.assert_called_once_with('fr')
+        return actual
+
+    def test_corrected_dead_key_composes_first_letter_and_preserves_paired_releases(self):
+        self.arm_accent()
+        event = self.raw_key(14, 'e')
+        self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyDown, event), event)
+        self.assertEqual(self.text(event), 'ê')
+        self.assertEqual(self.app.word_buffer, 'ê')
+        self.assertIsNone(self.app._pending_accent)
+        release = self.raw_key(14, 'e', down=False)
+        self.app._intercept_event(Quartz.kCGEventKeyUp, release)
+        self.assertEqual(self.text(release), 'ê')
+        # Native terminal state was nonzero; it must not affect the next e.
+        following = self.raw_key(14, 'e')
+        self.app._intercept_event(Quartz.kCGEventKeyDown, following)
+        self.assertEqual(self.text(following), 'e')
+        self.assertEqual(self.app.word_buffer, 'êe')
+        self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyUp,
+                      self.raw_key(33, '[', down=False)), SUPPRESS_EVENT)
+
+    def test_dead_key_shift_space_and_noncombining_letter_follow_native_translation(self):
+        for shifted, vk, flags, expected in (
+                (True, 14, 0, 'ë'), (True, 14, Quartz.kCGEventFlagMaskShift, 'Ë'),
+                (False, 14, Quartz.kCGEventFlagMaskShift, 'Ê'),
+                (False, 49, 0, '^'), (False, 12, 0, '^q'), (False, 33, 0, '^')):
+            with self.subTest(shifted=shifted, vk=vk, flags=flags):
+                self.app._reset_detection()
+                self.app.current_lang = 'en'
+                self.app.keyboard_switcher.toggle.reset_mock()
+                self.app._layout_overlay.show_language.reset_mock()
+                self.arm_accent(shifted)
+                self.app._intercept_event(Quartz.kCGEventFlagsChanged, self.raw_key(56, flags=flags))
+                event = self.raw_key(vk, 'e', flags=flags)
+                self.app._intercept_event(Quartz.kCGEventKeyDown, event)
+                self.assertEqual(self.text(event), expected)
+                self.assertIsNone(self.app._pending_accent)
+
+    def test_backspace_cancels_local_accent_without_deleting_previous_text(self):
+        self.arm_accent()
+        self.app.word_buffer = 'previous'
+        for down, kind in ((True, Quartz.kCGEventKeyDown), (False, Quartz.kCGEventKeyUp)):
+            self.assertIs(self.app._intercept_event(kind, self.raw_key(51, down=down)), SUPPRESS_EVENT)
+        self.assertEqual(self.app.word_buffer, 'previous')
+        self.assertIsNone(self.app._pending_accent)
+        event = self.raw_key(14, 'e')
+        self.app._intercept_event(Quartz.kCGEventKeyDown, event)
+        self.assertEqual(self.text(event), 'e')
+
+    def test_local_accent_cancels_on_reset_manual_layout_click_or_app_change(self):
+        for reason in ('reset', 'layout', 'click', 'application', 'command', 'option', 'navigation'):
+            with self.subTest(reason=reason):
+                self.app._reset_detection()
+                self.app.current_lang = 'en'
+                self.app.keyboard_switcher.toggle.reset_mock()
+                self.app._layout_overlay.show_language.reset_mock()
+                self.app._accent_context.return_value = (123, 0, 0, 0)
+                actual = self.arm_accent()
+                if reason == 'reset':
+                    self.app._reset_detection()
+                elif reason == 'layout':
+                    actual['language'] = 'en'
+                elif reason == 'click':
+                    self.app._accent_context.return_value = (123, 1, 0, 0)
+                elif reason == 'application':
+                    self.app._accent_context.return_value = (456, 0, 0, 0)
+                elif reason in ('command', 'option'):
+                    mask = (Quartz.kCGEventFlagMaskCommand if reason == 'command'
+                            else Quartz.kCGEventFlagMaskAlternate)
+                    self.app._intercept_event(Quartz.kCGEventFlagsChanged, self.raw_key(55, flags=mask))
+                else:
+                    self.app._intercept_event(Quartz.kCGEventKeyDown, self.raw_key(123))
+                event = self.raw_key(14, 'e')
+                self.app._intercept_event(Quartz.kCGEventKeyDown, event)
+                self.assertEqual(self.text(event), 'e')
+                self.assertIsNone(self.app._pending_accent)
+                self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyUp,
+                              self.raw_key(33, '[', down=False)), SUPPRESS_EVENT)
+
+    def test_holding_backspace_after_accent_cancellation_resumes_deletion(self):
+        self.arm_accent()
+        self.app.word_buffer = 'previous'
+        self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyDown,
+                      self.raw_key(51)), SUPPRESS_EVENT)
+        repeat = self.raw_key(51)
+        Quartz.CGEventSetIntegerValueField(repeat, Quartz.kCGKeyboardEventAutorepeat, 1)
+        self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyDown, repeat), repeat)
+        self.assertEqual(self.app.word_buffer, 'previou')
+        release = self.raw_key(51, down=False)
+        self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyUp, release), release)
+
+    def test_accent_autorepeat_is_consumed_but_fresh_press_discards_stale_suppression(self):
+        self.arm_accent()
+        event = self.raw_key(33, '[')
+        Quartz.CGEventSetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat, 1)
+        self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyDown, event), SUPPRESS_EVENT)
+        self.app._reset_detection()
+        event = self.raw_key(33, '^')
+        self.assertIs(self.app._intercept_event(Quartz.kCGEventKeyDown, event), event)
+        self.assertNotIn(33, self.app._suppressed_keyups)
+
     def test_french_correction_switches_back_on_same_physical_key_retry(self):
         actual = self.setup_virtual_layouts()
         actual['language'] = self.app.current_lang = 'fr'
@@ -275,8 +403,8 @@ class RuntimeTests(unittest.TestCase):
         self.setup_virtual_layouts()
         for vk, text in ((44, '/'), (51, '')):
             self.app._intercept_event(Quartz.kCGEventKeyDown, self.raw_key(vk, text))
-        self.app.keyboard_switcher.translate_key.side_effect = None
-        self.app.keyboard_switcher.translate_key.return_value = None
+        self.app.keyboard_switcher.translate_key_event.side_effect = None
+        self.app.keyboard_switcher.translate_key_event.return_value = None
         retry = self.raw_key(44, '/')
         self.app._intercept_event(Quartz.kCGEventKeyDown, retry)
         self.assertEqual(self.text(retry), '/')
@@ -360,9 +488,9 @@ class RuntimeTests(unittest.TestCase):
         self.app.keyboard_switcher.toggle.side_effect = toggle
         self.app.keyboard_switcher.sync_state.side_effect = lambda current: actual['language']
         self.app.keyboard_switcher.get_current_layout.side_effect = lambda: actual['language']
-        self.app.keyboard_switcher.translate_key.side_effect = (
-            lambda vk, flags, lang: ('É' if flags & Quartz.kCGEventFlagMaskShift else 'é')
-            if lang == 'fr' else '/')
+        self.app.keyboard_switcher.translate_key_event.side_effect = (
+            lambda vk, flags, lang, dead_state=0: KeyTranslation(
+                ('É' if flags & Quartz.kCGEventFlagMaskShift else 'é') if lang == 'fr' else '/', 0))
         return actual
 
     def test_pretranslated_fast_retries_alternate_without_any_sleep(self):
@@ -490,7 +618,7 @@ class RuntimeTests(unittest.TestCase):
         event = self.raw_key(44, '/', flags=Quartz.kCGEventFlagMaskCommand)
         self.app._intercept_event(Quartz.kCGEventKeyDown, event)
         self.assertEqual(self.text(event), '/')
-        self.app.keyboard_switcher.translate_key.assert_not_called()
+        self.app.keyboard_switcher.translate_key_event.assert_not_called()
         self.assertIsNone(self.app._pending_correction)
 
     def test_paused_input_is_never_rewritten(self):
@@ -499,7 +627,7 @@ class RuntimeTests(unittest.TestCase):
         event = self.raw_key(44, '/')
         self.app._intercept_event(Quartz.kCGEventKeyDown, event)
         self.assertEqual(self.text(event), '/')
-        self.app.keyboard_switcher.translate_key.assert_not_called()
+        self.app.keyboard_switcher.translate_key_event.assert_not_called()
 
     def test_manual_menu_change_supersedes_pending_retry(self):
         actual = self.setup_virtual_layouts()
@@ -510,7 +638,7 @@ class RuntimeTests(unittest.TestCase):
         self.app._intercept_event(Quartz.kCGEventKeyDown, event)
         self.assertEqual(self.text(event), '/')
         self.assertEqual(self.app.current_lang, 'fr')
-        self.app.keyboard_switcher.translate_key.assert_not_called()
+        self.app.keyboard_switcher.translate_key_event.assert_not_called()
 
     def test_option_backspace_deletes_word_without_switching(self):
         self.setup_virtual_layouts()

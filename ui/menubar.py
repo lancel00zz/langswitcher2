@@ -15,14 +15,14 @@ from typing import Optional
 
 import rumps
 from pynput import keyboard
-from Cocoa import NSApplication
+from Cocoa import NSApplication, NSWorkspace
 
 from config import Config
 from version import __version__, __app_name__, __author__
 from detectors import LanguageDetector, FrustrationDetector
 from switchers import KeyboardSwitcher
 from switchers.input_observer import InputSourceObserver
-from keyboard_events import KeyboardEventTap
+from keyboard_events import KeyboardEventTap, SUPPRESS_EVENT
 from keyboard_access import KeyboardAccessError, collect_access_report
 from ui.permissions_window import KeyboardAccessWindow
 from ui.settings import PrefsWindow
@@ -68,6 +68,8 @@ class LangSwitcherApp(rumps.App):
         self._state_lock = threading.RLock()
         self._shortcut_keys_down = set()
         self._pending_correction = None
+        self._pending_accent = None
+        self._suppressed_keyups = set()
         self._rewritten_keyups = {}
         self._detection_epoch = 0
         self._word_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='language-detection')
@@ -285,6 +287,7 @@ class LangSwitcherApp(rumps.App):
         self.frustration_detector.clear_history()
         self._detection_epoch += 1
         self._pending_correction = None
+        self._pending_accent = None
 
     def _get_script_dir(self) -> str:
         """Get directory containing bundled resources (im-select)"""
@@ -458,6 +461,9 @@ class LangSwitcherApp(rumps.App):
             self._shortcut_keys_down.add(keyboard.Key.ctrl)
 
         if event_type == Quartz.kCGEventKeyUp:
+            if vk in self._suppressed_keyups:
+                self._suppressed_keyups.discard(vk)
+                return SUPPRESS_EVENT
             rewritten = self._rewritten_keyups.pop(vk, None)
             if rewritten is not None:
                 Quartz.CGEventKeyboardSetUnicodeString(event, len(rewritten.encode('utf-16-le')) // 2, rewritten)
@@ -472,10 +478,19 @@ class LangSwitcherApp(rumps.App):
         if event_type != Quartz.kCGEventKeyDown:
             return event
 
-        if not Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat):
+        repeat = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat)
+        if not repeat:
             # A fresh physical press supersedes a release that macOS may have
             # withheld; auto-repeat still belongs to the outstanding key-down.
             self._rewritten_keyups.pop(vk, None)
+            self._suppressed_keyups.discard(vk)
+        elif vk in self._suppressed_keyups:
+            if vk != keyboard.Key.backspace.value.vk:
+                # Holding the consumed accent key must not insert repeats.
+                return SUPPRESS_EVENT
+            # The first Backspace cancelled the accent; holding it can now
+            # delete existing text, with its release forwarded normally.
+            self._suppressed_keyups.discard(vk)
 
         if vk == keyboard.Key.backspace.value.vk and flags & Quartz.kCGEventFlagMaskAlternate:
             # Option+Backspace deletes a whole word, not just the last key.
@@ -483,8 +498,13 @@ class LangSwitcherApp(rumps.App):
             return event
 
         if self.detecting and not self._shortcut_keys_down:
+            if self._pending_accent is not None:
+                if self._compose_accent(vk, flags, event) is SUPPRESS_EVENT:
+                    return SUPPRESS_EVENT
             if self._pending_correction is not None:
                 self._confirm_correction(vk, flags, event)
+                if vk in self._suppressed_keyups:
+                    return SUPPRESS_EVENT
             elif vk in self.frustration_detector.FRUSTRATION_ELIGIBLE_KEYS:
                 self._sync_with_macos()
         key = SPECIAL_KEYS_BY_VK.get(vk)
@@ -628,8 +648,8 @@ class LangSwitcherApp(rumps.App):
         if source_lang not in available:
             return False
         target = available[(available.index(source_lang) + 1) % len(available)]
-        text = self.keyboard_switcher.translate_key(vk, flags, target)
-        if not text or self.keyboard_switcher.toggle(source_lang, available) != target:
+        translation = self.keyboard_switcher.translate_key_event(vk, flags, target)
+        if translation is None or self.keyboard_switcher.toggle(source_lang, available) != target:
             return False
         self.current_lang = target
         icon = self.keyboard_switcher.get_icon(target)
@@ -637,8 +657,58 @@ class LangSwitcherApp(rumps.App):
             self.base_icon = icon
             self._update_icon()
         self._reset_detection()
-        Quartz.CGEventKeyboardSetUnicodeString(event, len(text.encode('utf-16-le')) // 2, text)
-        self._rewritten_keyups[vk] = text
+        if translation.text:
+            self._rewrite_key(event, vk, translation.text)
+        else:
+            # Do not inject a literal accent, or forward a second native dead
+            # key. Keep Carbon's local state until the following physical key.
+            self._pending_accent = (target, translation.dead_state, self._accent_context())
+            self._suppressed_keyups.add(vk)
         self._queue_layout_feedback(target)
         logging.info("[FRUSTRATION] Confirmed retry switched to %s", target)
         return True
+
+    def _rewrite_key(self, event, vk, text):
+        Quartz.CGEventKeyboardSetUnicodeString(event, len(text.encode('utf-16-le')) // 2, text)
+        self._rewritten_keyups[vk] = text
+
+    @staticmethod
+    def _accent_context():
+        """Discard a local accent after a click or a change of application."""
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        return (app.processIdentifier() if app else None, *(
+            Quartz.CGEventSourceCounterForEventType(Quartz.kCGEventSourceStateCombinedSessionState, kind)
+            for kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventRightMouseDown,
+                         Quartz.kCGEventOtherMouseDown)))
+
+    def _compose_accent(self, vk, flags, event):
+        """Complete only the dead-key sequence started by a corrected retry."""
+        language, dead_state, context = self._pending_accent
+        self._pending_accent = None
+        if context != self._accent_context():
+            self._reset_detection()
+            return
+        if self.keyboard_switcher.get_current_layout() != language:
+            self._sync_with_macos()
+            return
+        key = SPECIAL_KEYS_BY_VK.get(vk)
+        if flags & Quartz.kCGEventFlagMaskAlternate or key in EDITING_KEYS:
+            self._reset_detection()
+            return
+        if key == keyboard.Key.backspace:
+            # No accent text was inserted, so cancel without deleting a letter.
+            self._suppressed_keyups.add(vk)
+            return SUPPRESS_EVENT
+        if key is not None and key not in WORD_BOUNDARY_KEYS:
+            self._reset_detection()
+            return
+        translation = self.keyboard_switcher.translate_key_event(vk, flags, language, dead_state)
+        if translation is None:
+            return
+        if not translation.text:
+            self._pending_accent = (language, translation.dead_state, context)
+            self._suppressed_keyups.add(vk)
+            return SUPPRESS_EVENT
+        # Carbon can return a nonzero terminal state along with committed text.
+        # Do not retain that state and accidentally accent a later letter.
+        self._rewrite_key(event, vk, translation.text)

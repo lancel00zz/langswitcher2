@@ -2,7 +2,7 @@
 
 from typing import Optional, Dict, Tuple
 
-from .macos import NativeInputSources
+from .macos import KeyTranslation, NativeInputSources
 
 
 class KeyboardSwitcher:
@@ -34,6 +34,13 @@ class KeyboardSwitcher:
         if lang not in self.layouts:
             return None
         return self.native.translate_key(self.layouts[lang][0], vk_code, flags)
+
+    def translate_key_event(self, vk_code: int, flags: int, lang: str,
+                            dead_state: int = 0) -> Optional[KeyTranslation]:
+        """Translate a retry or its following key without losing accent state."""
+        if lang not in self.layouts:
+            return None
+        return self.native.translate_key_event(self.layouts[lang][0], vk_code, flags, dead_state)
 
     def toggle(self, current_lang: str, available_langs: list) -> Optional[str]:
         if current_lang not in available_langs:
