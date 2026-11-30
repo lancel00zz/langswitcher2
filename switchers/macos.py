@@ -6,10 +6,19 @@ calling this backend from a pynput worker is deliberately rejected.
 """
 
 import ctypes
+from dataclasses import dataclass
 import logging
 import sys
 import threading
 from typing import Iterable, Optional
+
+
+@dataclass(frozen=True)
+class KeyTranslation:
+    """Text and opaque dead-key state produced by one local translation."""
+
+    text: str
+    dead_state: int
 
 
 def _carbon_modifiers(flags: int) -> int:
@@ -92,24 +101,36 @@ class _CarbonAPI:
         return self._select(source)
 
     def translate(self, source, vk: int, modifiers: int) -> Optional[str]:
+        """Translate a standalone character without starting a dead-key sequence."""
+        result = self._translate_key(source, vk, modifiers, options=1, dead_state=0)
+        return result.text if result and result.text else None
+
+    def translate_event(self, source, vk: int, modifiers: int,
+                        dead_state: int = 0) -> Optional[KeyTranslation]:
+        """Translate locally, preserving native state for a following accent key."""
+        return self._translate_key(source, vk, modifiers, options=0, dead_state=dead_state)
+
+    def _translate_key(self, source, vk, modifiers, *, options, dead_state):
         data = self._property(source, self._layout_data_key)
         if not data:
             return None
         layout = self._data_bytes(data)
         if not layout:
             return None
-        # This is a local translation only. Dead-key state is never injected
-        # into the system or carried between calls.
-        dead_state = ctypes.c_uint32(0)
+        # The caller owns this state; these queries neither select a layout nor
+        # alter macOS's keyboard composition state.
+        state = ctypes.c_uint32(dead_state)
         actual_count = ctypes.c_ulong(0)  # UniCharCount is unsigned long.
         output = (ctypes.c_uint16 * 255)()
         status = self._translate(layout, vk, 0, modifiers, self._keyboard_type(),
-                                 1, ctypes.byref(dead_state), len(output),
+                                 options, ctypes.byref(state), len(output),
                                  ctypes.byref(actual_count), output)
-        if status != 0 or not 0 < actual_count.value <= len(output):
+        if (status != 0 or actual_count.value > len(output)
+                or (actual_count.value == 0 and state.value == 0)):
             return None
         encoding = 'utf-16-le' if sys.byteorder == 'little' else 'utf-16-be'
-        return ctypes.string_at(output, actual_count.value * 2).decode(encoding)
+        text = ctypes.string_at(output, actual_count.value * 2).decode(encoding)
+        return KeyTranslation(text, state.value)
 
 
 class NativeInputSources:
@@ -212,6 +233,16 @@ class NativeInputSources:
         if source is None or not 0 <= vk <= 0xFFFF:
             return None
         return self._api.translate(source, vk, _carbon_modifiers(flags))
+
+    def translate_key_event(self, layout_id: str, vk: int, flags: int,
+                            dead_state: int = 0) -> Optional[KeyTranslation]:
+        """Translate one key, optionally continuing a local dead-key sequence."""
+        self._require_open()
+        source = self._sources.get(layout_id)
+        if (source is None or not 0 <= vk <= 0xFFFF
+                or not 0 <= dead_state <= 0xFFFFFFFF):
+            return None
+        return self._api.translate_event(source, vk, _carbon_modifiers(flags), dead_state)
 
     def close(self):
         self._require_main_thread()

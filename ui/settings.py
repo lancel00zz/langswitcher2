@@ -1,33 +1,37 @@
 """
 Settings Window UI
 
-HTML/WebView-based preferences window with collapsible table sections.
+Compact General and Advanced preferences with a temporary live flag preview.
 """
 
-import os
-import sys
-import subprocess
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from html import escape
+from PyObjCTools import AppHelper
 from Cocoa import (
     NSAlert,
+    NSAlertFirstButtonReturn,
     NSApp,
     NSWindow,
     NSBackingStoreBuffered,
     NSButton,
+    NSOpenPanel,
+    NSModalResponseOK,
+    NSTextField,
     NSRunningApplication,
     NSApplicationActivateIgnoringOtherApps,
     NSObject,
     NSMakeRect,
     NSWindowStyleMaskTitled,
     NSWindowStyleMaskClosable,
-    NSURL,
 )
 import objc
 from WebKit import WKWebView
 
 from config import Config
-from version import __version__, __build__, __app_name__, __author__
+from flag_assets import FlagAssetStore
+from version import __app_name__
 
 
 class MessageHandler(NSObject):
@@ -57,7 +61,20 @@ class PrefsWindow(NSObject):
         
         self.on_save = None
         self.on_flag_preview = None
+        self.on_open_log = None
+        self._selected_pane = "general"
+        self._flag_asset_store = FlagAssetStore()
+        self._flag_assets = {lang: getattr(config.flag_overlay, f'{lang}_image', '') for lang in ('en', 'fr')}
+        self._asset_thumbnails = {}
+        for lang, identifier in self._flag_assets.items():
+            asset = self._flag_asset_store.describe(identifier) if identifier else None
+            self._asset_thumbnails[lang] = asset.thumbnail if asset else ''
+        self._asset_executor = None
+        self._asset_session = 0
+        self._asset_generation = {'en': 0, 'fr': 0}
+        self._asset_busy = set()
         self._flag_preview_active = False
+        self._flag_preview_language = None
         self._preview_session = 0
         self._window_open = False
         self._saving = False
@@ -65,7 +82,7 @@ class PrefsWindow(NSObject):
         self._pending_flag_enabled = None
 
         # Create window
-        WIDTH, HEIGHT = 600, 650
+        WIDTH, HEIGHT = 560, 680
         rect = NSMakeRect(0, 0, WIDTH, HEIGHT)
         self.win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             rect,
@@ -73,7 +90,7 @@ class PrefsWindow(NSObject):
             NSBackingStoreBuffered,
             False
         )
-        self.win.setTitle_("Settings")
+        self.win.setTitle_(f"{__app_name__} Settings")
         self.win.setReleasedWhenClosed_(False)
         self.win.setDelegate_(self)
         self.win.center()
@@ -112,6 +129,7 @@ class PrefsWindow(NSObject):
         save_btn.setTarget_(self)
         save_btn.setAction_("save:")
         content.addSubview_(save_btn)
+        self._save_button = save_btn
         
         cancel_btn = NSButton.alloc().initWithFrame_(NSMakeRect(W - 210, 14, 90, 32))
         cancel_btn.setTitle_("Cancel")
@@ -122,274 +140,339 @@ class PrefsWindow(NSObject):
         content.addSubview_(cancel_btn)
     
     def __generate_html(self):
-        """Generate HTML content for settings"""
+        """Keep all editable fields in one form while showing one pane at a time."""
         positions = (
-            ("center", "Center"), ("top_left", "Top left"),
-            ("top_right", "Top right"), ("bottom_left", "Bottom left"),
-            ("bottom_right", "Bottom right"),
+            ("center", "Center"), ("top_left", "Top Left"),
+            ("top_right", "Top Right"), ("bottom_left", "Bottom Left"),
+            ("bottom_right", "Bottom Right"),
         )
         position_options = "\n".join(
             f'<option value="{value}"{" selected" if self.config.flag_overlay.position == value else ""}>{label}</option>'
             for value, label in positions
         )
+        selected_pane = json.dumps(self._selected_pane)
+        flag_assets = json.dumps(self._flag_assets)
+        flag_thumbnails = json.dumps(self._asset_thumbnails)
         return f"""
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<meta http-equiv="Pragma" content="no-cache">
-<meta http-equiv="Expires" content="0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-body {{
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-    font-size: 13px;
-    margin: 10px;
-    background: #f5f5f5;
+:root {{
+    color-scheme: light dark;
+    font: 13px -apple-system, BlinkMacSystemFont, sans-serif;
+    --background: #f5f5f7;
+    --group: #fff;
+    --border: rgba(0, 0, 0, .10);
+    --secondary: #626269;
 }}
-
-details {{
-    margin-bottom: 8px;
+@media (prefers-color-scheme: dark) {{
+    :root {{
+        --background: #242426;
+        --group: #303033;
+        --border: rgba(255, 255, 255, .12);
+        --secondary: #b3b3bb;
+    }}
 }}
-
-summary {{
-    font-weight: bold;
-    font-size: 12px;
-    padding: 5px 8px;
-    background: #e0e0e0;
-    cursor: pointer;
-    border: 1px solid #ccc;
-    user-select: none;
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; color: CanvasText; background: var(--background); }}
+button, input, select {{ font: inherit; accent-color: AccentColor; }}
+button, select, input[type="checkbox"], input[type="range"], summary {{ cursor: pointer; }}
+button {{ padding: 4px 11px; min-height: 26px; }}
+:focus-visible {{ outline: 3px solid Highlight; outline-offset: 3px; }}
+[hidden] {{ display: none !important; }}
+.tabs {{
+    position: sticky; top: 0; z-index: 1;
+    display: flex; justify-content: center; gap: 3px;
+    padding: 13px 20px 12px; background: var(--background);
+    border-bottom: 1px solid var(--border);
 }}
-
-summary::-webkit-details-marker {{
-    margin-right: 5px;
+.tabs button {{
+    min-width: 105px; border: 1px solid transparent;
+    border-radius: 7px; background: transparent; color: inherit;
 }}
-
-table {{
-    width: 100%;
-    border-collapse: collapse;
-    background: white;
-    margin-top: 0px;
-    border: 1px solid #ccc;
+.tabs button[aria-selected="true"] {{
+    background: var(--group); border-color: var(--border);
+    box-shadow: 0 1px 2px rgba(0,0,0,.05); font-weight: 600;
 }}
-
-td {{
-    padding: 1px 8px;
-    border: 1px solid #ddd;
-    height: 22px;
-    line-height: 1.0;
-    vertical-align: middle;
+main {{ padding: 14px 22px 12px; }}
+h2 {{ font-size: 13px; margin: 0 0 8px 2px; font-weight: 600; }}
+.group {{
+    background: var(--group); border: 1px solid var(--border);
+    border-radius: 10px; padding: 0 14px; margin-bottom: 12px;
 }}
-
-td:first-child {{
-    width: 45%;
-    font-weight: normal;
+.row {{
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; min-height: 36px; padding: 7px 0;
 }}
-
-td:nth-child(2) {{
-    width: 55%;
+.row + .row {{ border-top: 1px solid var(--border); }}
+.label {{ flex: 1; min-width: 0; }}
+.hint {{ font-size: 11px; line-height: 1.45; color: var(--secondary); margin: 4px 0 0; }}
+.helper {{ font-size: 11px; color: var(--secondary); line-height: 1.5; margin: -8px 2px 15px; }}
+.toggle {{ width: 17px; height: 17px; margin: 0; flex: 0 0 auto; }}
+.feature-title {{ font-weight: 600; }}
+.feature-switch {{
+    -webkit-appearance: none; appearance: none; position: relative;
+    width: 34px; height: 20px; margin: 0; flex: 0 0 auto;
+    border: 1px solid rgba(0, 0, 0, .12); border-radius: 12px;
+    background: #b7b7bd;
 }}
-
-input[type="text"], input[type="number"] {{
-    width: 95%;
-    padding: 0px 4px;
-    border: none;
-    background: transparent;
-    font-size: 12px;
-    color: #000;  /* Black for editable */
-    height: 18px;
-    line-height: 1.0;
-    margin: 0;
+.feature-switch::before {{
+    content: ''; position: absolute; top: 1px; left: 1px;
+    width: 16px; height: 16px; border-radius: 50%; background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .2);
 }}
-
-input[type="text"]:focus, input[type="number"]:focus {{
-    outline: 1px solid #4A90E2;
-    background: white;
+.feature-switch:checked {{ background: #007aff; background: AccentColor; }}
+.feature-switch:checked::before {{ transform: translateX(14px); }}
+@media (prefers-color-scheme: dark) {{
+    .feature-switch:not(:checked) {{ background: #66666d; }}
 }}
-
-input[type="checkbox"] {{
-    width: 18px;
-    height: 18px;
-    margin: 0;
-    vertical-align: middle;
+.flag-controls {{
+    border: 0; border-top: 1px solid var(--border);
+    padding: 0; margin: 0; min-width: 0;
 }}
-
-.slider-control {{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 4px 0;
+.flag-controls:disabled {{ opacity: .5; }}
+.flag-controls :disabled {{ cursor: default; }}
+.test-actions {{ display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }}
+.test-link {{ border: 0; background: transparent; padding: 2px 0; color: LinkText; text-decoration: underline; }}
+.test-link:disabled {{ color: var(--secondary); }}
+.slider-control {{ display: flex; align-items: center; gap: 10px; width: 252px; }}
+.slider-control input {{ width: 100%; min-width: 0; }}
+.slider-control output {{ min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; }}
+select {{ width: 160px; }}
+input[type="number"] {{ width: 72px; text-align: right; padding: 3px 5px; }}
+summary {{ padding: 12px 0; font-weight: 500; }}
+.diagnostics {{ margin: 0; padding: 0 0 12px; }}
+.diagnostics dt {{ font-size: 11px; color: var(--secondary); margin-top: 10px; }}
+.diagnostics dd {{ margin: 3px 0 0; font-size: 11px; overflow-wrap: anywhere; user-select: text; }}
+.open-log {{ margin-bottom: 14px; }}
+.flag-image-row {{ gap: 12px; min-height: 51px; }}
+.flag-image-choice {{ display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }}
+.flag-thumbnail {{
+    display: flex; align-items: center; justify-content: center;
+    width: 24px; height: 16px; flex: 0 0 24px;
 }}
-
-.slider-control input[type="range"] {{
-    flex: 1;
-    min-width: 0;
-    width: 100%;
-}}
-
-.slider-control output {{
-    min-width: 42px;
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-}}
-
-select {{
-    width: 95%;
-    font: inherit;
-    margin: 3px 0;
-}}
-
-.flag-preview-link {{
-    margin-left: 10px;
-    font-size: 12px;
-    color: #1769aa;
-}}
-
-.readonly {{
-    color: #888;  /* Grey for read-only */
-    font-style: italic;
-    background: #f8f8f8;  /* Subtle background hint */
-}}
+.flag-thumbnail img {{ display: block; width: 24px; height: 16px; object-fit: contain; }}
+.flag-default {{ display: block; position: relative; width: 24px; height: 16px; }}
+.flag-default-en {{ background: repeating-linear-gradient(to bottom, #b22234 0, #b22234 1.23px, #fff 1.23px, #fff 2.46px); }}
+.flag-default-en::before {{ content: ''; position: absolute; top: 0; left: 0; width: 10px; height: 8.6px; background: #3c3b6e; }}
+.flag-default-fr {{ background: linear-gradient(to right, #002654 0, #002654 33.333%, #fff 33.333%, #fff 66.667%, #ed2939 66.667%); }}
+.flag-image-label {{ min-width: 0; }}
+.flag-image-status {{ margin: 2px 0 0; font-size: 11px; line-height: 1.35; color: var(--secondary); }}
+.flag-image-actions {{ display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }}
+.flag-image-actions button {{ font-size: 11px; padding: 3px 8px; }}
+code {{ font: 11px ui-monospace, Menlo, monospace; }}
 </style>
 </head>
 <body>
-
-<details open>
-<summary>Keyboard switch flag</summary>
-<table>
-<tr>
-    <td><label for="flag_overlay.enabled">Show flag on keyboard switch</label></td>
-    <td><input type="checkbox" id="flag_overlay.enabled" {'checked' if self.config.flag_overlay.enabled else ''}>
-        <a href="#" id="flag-preview-link" class="flag-preview-link" onclick="toggleFlagPreview(); return false;">Display flag</a></td>
-</tr>
-<tr>
-    <td><label for="flag_overlay.size_percent">Flag size</label></td>
-    <td><div class="slider-control">
-        <input type="range" id="flag_overlay.size_percent" min="50" max="250" step="5" value="{self.config.flag_overlay.size_percent}"
-            oninput="document.getElementById('flag-size-value').textContent = this.value + '%'; updateFlagPreview();">
-        <output id="flag-size-value" for="flag_overlay.size_percent">{self.config.flag_overlay.size_percent}%</output>
-    </div></td>
-</tr>
-<tr>
-    <td><label for="flag_overlay.position">Position</label></td>
-    <td><select id="flag_overlay.position" onchange="updateFlagPreview();">
-        {position_options}
-    </select></td>
-</tr>
-<tr>
-    <td><label for="flag_overlay.opacity_percent">Opacity</label></td>
-    <td><div class="slider-control">
-        <input type="range" id="flag_overlay.opacity_percent" min="20" max="100" step="5" value="{self.config.flag_overlay.opacity_percent}"
-            oninput="document.getElementById('flag-opacity-value').textContent = this.value + '%'; updateFlagPreview();">
-        <output id="flag-opacity-value" for="flag_overlay.opacity_percent">{self.config.flag_overlay.opacity_percent}%</output>
-    </div></td>
-</tr>
-</table>
-</details>
-
-<details open>
-<summary>detection settings</summary>
-<table>
-<tr>
-    <td>Buffer Size</td>
-    <td><input type="number" id="detection.buffer_size" value="{self.config.detection.buffer_size}"></td>
-</tr>
-<tr>
-    <td>Switch threshold</td>
-    <td><input type="number" id="detection.switch_threshold" value="{self.config.detection.switch_threshold}"></td>
-</tr>
-<tr>
-    <td>Minimum Word Length</td>
-    <td><input type="number" id="detection.min_word_length" value="{self.config.detection.min_word_length}"></td>
-</tr>
-<tr>
-    <td>Model Confidence Threshold</td>
-    <td><input type="number" step="0.01" id="detection.model_confidence_threshold" value="{self.config.detection.model_confidence_threshold}"></td>
-</tr>
-<tr>
-    <td>Fallback to buffer on ambiguous</td>
-    <td><input type="checkbox" id="detection.fallback_to_buffer_on_ambiguous" {'checked' if self.config.detection.fallback_to_buffer_on_ambiguous else ''}></td>
-</tr>
-</table>
-</details>
-
-<details open>
-<summary>frustration detection</summary>
-<p>To change <code>/</code> to <code>é</code>, delete it with Backspace, then press the same physical key within 2.5 seconds. The retry switches the layout and shows the flag. For <code>/c</code>, delete both characters before retrying. A space, Enter, or 2.5 seconds of inactivity cancels the correction.</p>
-<table>
-<tr>
-    <td>Enable Frustration detection</td>
-    <td><input type="checkbox" id="frustration.enabled" {'checked' if self.config.frustration.enabled else ''}></td>
-</tr>
-<tr>
-    <td>Eligible physical keys (US labels)</td>
-    <td class="readonly">/ . [ ] ` , ; ' &#92; 6</td>
-</tr>
-</table>
-</details>
-
-<details open>
-<summary>application</summary>
-<table>
-<tr>
-    <td>Debug log path</td>
-    <td><span class="readonly">{self.config.app.debug_log_path}</span></td>
-</tr>
-</table>
-</details>
-
-<details open>
-<summary>languages</summary>
-<table>
-<tr>
-    <td>Detection languages</td>
-    <td class="readonly">{', '.join(self.config.language.detection_langs)}</td>
-</tr>
-<tr>
-    <td>EN dictionary</td>
-    <td class="readonly">{self.config.language.dict_langs.get('en', 'N/A')}</td>
-</tr>
-<tr>
-    <td>EN layout</td>
-    <td class="readonly">{self.config.language.layouts['en'][0]}</td>
-</tr>
-<tr>
-    <td>FR dictionary</td>
-    <td class="readonly">{self.config.language.dict_langs.get('fr', 'N/A')}</td>
-</tr>
-<tr>
-    <td>FR layout</td>
-    <td class="readonly">{self.config.language.layouts['fr'][0]}</td>
-</tr>
-</table>
-</details>
-
-<details open>
-<summary>about</summary>
-<table>
-<tr>
-    <td>Version</td>
-    <td class="readonly">{__version__}</td>
-</tr>
-<tr>
-    <td>Build</td>
-    <td class="readonly">{__build__}</td>
-</tr>
-<tr>
-    <td>Author</td>
-    <td class="readonly">{__author__}</td>
-</tr>
-</table>
-</details>
-
+<nav class="tabs" role="tablist" aria-label="Settings">
+    <button type="button" role="tab" id="tab-general" aria-controls="pane-general" aria-selected="true"
+        onclick="showPane('general')">General</button>
+    <button type="button" role="tab" id="tab-advanced" aria-controls="pane-advanced" aria-selected="false" tabindex="-1"
+        onclick="showPane('advanced')">Advanced</button>
+</nav>
+<main>
+<section id="pane-general" role="tabpanel" aria-labelledby="tab-general">
+    <div class="group">
+        <div class="row">
+            <div class="label">
+                <label class="feature-title" for="frustration.enabled">Backspace Correction</label>
+                <p class="hint">Delete a mistaken key, then press the same key within 2.5 seconds<br>to switch layouts. For example: <code>/ → Backspace → / = é</code>.</p>
+            </div>
+            <input class="feature-switch" type="checkbox" role="switch" id="frustration.enabled" {'checked' if self.config.frustration.enabled else ''}>
+        </div>
+    </div>
+    <div class="group">
+        <div class="row">
+            <div class="label">
+                <label class="feature-title" for="flag_overlay.enabled">Briefly show flag when switching keyboard layout</label>
+            </div>
+            <input class="feature-switch" type="checkbox" role="switch" id="flag_overlay.enabled" onchange="updateFlagControls();" {'checked' if self.config.flag_overlay.enabled else ''}>
+        </div>
+        <fieldset class="flag-controls" id="flag-appearance-controls" aria-label="Flag appearance" {'' if self.config.flag_overlay.enabled else 'disabled'}>
+        <div class="row">
+            <div class="label">
+                <div class="test-actions">
+                    <button class="test-link" id="flag-test-en" type="button" onclick="testFlag('en')">Test English flag</button>
+                    <button class="test-link" id="flag-test-fr" type="button" onclick="testFlag('fr')">Test French flag</button>
+                    <button class="test-link" id="flag-stop-test" type="button" onclick="stopFlagTest()" hidden>Stop test</button>
+                </div>
+                <p class="hint">Tests use the display time below.</p>
+            </div>
+        </div>
+        <div class="row">
+            <label class="label" for="flag_overlay.size_percent">Size</label>
+            <div class="slider-control">
+                <input type="range" id="flag_overlay.size_percent" min="50" max="400" step="5" value="{self.config.flag_overlay.size_percent}"
+                    oninput="document.getElementById('flag-size-value').textContent = this.value + '%'; updateFlagPreview();">
+                <output id="flag-size-value" for="flag_overlay.size_percent">{self.config.flag_overlay.size_percent}%</output>
+            </div>
+        </div>
+        <div class="row">
+            <label class="label" for="flag_overlay.position">Position</label>
+            <select id="flag_overlay.position" onchange="updateFlagPreview();">{position_options}</select>
+        </div>
+        <div class="row">
+            <label class="label" for="flag_overlay.opacity_percent">Opacity</label>
+            <div class="slider-control">
+                <input type="range" id="flag_overlay.opacity_percent" min="20" max="100" step="5" value="{self.config.flag_overlay.opacity_percent}"
+                    oninput="document.getElementById('flag-opacity-value').textContent = this.value + '%'; updateFlagPreview();">
+                <output id="flag-opacity-value" for="flag_overlay.opacity_percent">{self.config.flag_overlay.opacity_percent}%</output>
+            </div>
+        </div>
+        <div class="row">
+            <label class="label" for="flag_overlay.duration_seconds">Display Time</label>
+            <div class="slider-control">
+                <input type="range" id="flag_overlay.duration_seconds" min="0.1" max="5" step="0.1" value="{self.config.flag_overlay.duration_seconds}"
+                    oninput="document.getElementById('flag-duration-value').textContent = Number(this.value).toFixed(1) + ' s'; updateFlagPreview();">
+                <output id="flag-duration-value" for="flag_overlay.duration_seconds">{self.config.flag_overlay.duration_seconds:.1f} s</output>
+            </div>
+        </div>
+        </fieldset>
+    </div>
+    <div class="group">
+        <div class="row"><div class="label"><span class="feature-title">Flag Images</span>
+            <p class="hint">Used in the on-screen display. PNG, JPG, GIF.<br>
+            Recommended: PNG, around 3000 px wide (e.g. 3000 × 2000 px for a 3:2 flag).<br>
+            Keep the flag’s original proportions and trim empty borders.</p>
+        </div></div>
+        <fieldset class="flag-controls" id="flag-image-controls" aria-label="Flag images">
+            <div class="row flag-image-row" id="flag-image-row-en">
+                <div class="flag-image-choice">
+                    <span class="flag-thumbnail">
+                        <span class="flag-default flag-default-en" id="flag-default-en" role="img" aria-label="Default U.S. flag"></span>
+                        <img id="flag-thumbnail-en" alt="Selected English flag" hidden>
+                    </span>
+                    <div class="flag-image-label"><span>English</span><p class="flag-image-status" id="flag-image-status-en" aria-live="polite">Default</p></div>
+                </div>
+                <div class="flag-image-actions">
+                    <button type="button" onclick="postAction('choose_flag_file', {{lang: 'en'}})" aria-label="Choose an English flag image">Choose File…</button>
+                    <button type="button" onclick="postAction('choose_flag_url', {{lang: 'en'}})" aria-label="Load an English flag image from a URL">URL…</button>
+                    <button type="button" onclick="postAction('reset_flag_asset', {{lang: 'en'}})" aria-label="Use the default English flag">Default</button>
+                </div>
+            </div>
+            <div class="row flag-image-row" id="flag-image-row-fr">
+                <div class="flag-image-choice">
+                    <span class="flag-thumbnail">
+                        <span class="flag-default flag-default-fr" id="flag-default-fr" role="img" aria-label="Default French flag"></span>
+                        <img id="flag-thumbnail-fr" alt="Selected French flag" hidden>
+                    </span>
+                    <div class="flag-image-label"><span>French</span><p class="flag-image-status" id="flag-image-status-fr" aria-live="polite">Default</p></div>
+                </div>
+                <div class="flag-image-actions">
+                    <button type="button" onclick="postAction('choose_flag_file', {{lang: 'fr'}})" aria-label="Choose a French flag image">Choose File…</button>
+                    <button type="button" onclick="postAction('choose_flag_url', {{lang: 'fr'}})" aria-label="Load a French flag image from a URL">URL…</button>
+                    <button type="button" onclick="postAction('reset_flag_asset', {{lang: 'fr'}})" aria-label="Use the default French flag">Default</button>
+                </div>
+            </div>
+        </fieldset>
+    </div>
+</section>
+<section id="pane-advanced" role="tabpanel" aria-labelledby="tab-advanced" hidden>
+    <h2>Language Detection</h2>
+    <div class="group">
+        <div class="row">
+            <label class="label" for="detection.buffer_size">Detection History Size</label>
+            <input type="number" min="1" id="detection.buffer_size" value="{self.config.detection.buffer_size}">
+        </div>
+        <div class="row">
+            <label class="label" for="detection.switch_threshold">Detections Required to Switch</label>
+            <input type="number" min="1" id="detection.switch_threshold" value="{self.config.detection.switch_threshold}">
+        </div>
+        <div class="row">
+            <label class="label" for="detection.min_word_length">Minimum Word Length</label>
+            <input type="number" min="1" id="detection.min_word_length" value="{self.config.detection.min_word_length}">
+        </div>
+        <div class="row">
+            <div class="label">
+                <label for="detection.model_confidence_threshold">Minimum Detection Confidence</label>
+                <p class="hint">From 0 to 1. Higher values require more certainty.</p>
+            </div>
+            <input type="number" min="0" max="1" step="0.01" id="detection.model_confidence_threshold" value="{self.config.detection.model_confidence_threshold}">
+        </div>
+        <div class="row">
+            <label class="label" for="detection.fallback_to_buffer_on_ambiguous">Use Recent Language When Uncertain</label>
+            <input class="toggle" type="checkbox" id="detection.fallback_to_buffer_on_ambiguous" {'checked' if self.config.detection.fallback_to_buffer_on_ambiguous else ''}>
+        </div>
+    </div>
+    <details class="group">
+        <summary>Diagnostics</summary>
+        <dl class="diagnostics">
+            <dt>Eligible Physical Keys (U.S. Labels)</dt><dd><code>/ . [ ] ` , ; ' &#92; 6</code></dd>
+            <dt>Detection Languages</dt><dd>{escape(', '.join(self.config.language.detection_langs))}</dd>
+            <dt>English Dictionary</dt><dd>{escape(self.config.language.dict_langs.get('en', 'N/A'))}</dd>
+            <dt>English Layout</dt><dd>{escape(self.config.language.layouts['en'][0])}</dd>
+            <dt>French Dictionary</dt><dd>{escape(self.config.language.dict_langs.get('fr', 'N/A'))}</dd>
+            <dt>French Layout</dt><dd>{escape(self.config.language.layouts['fr'][0])}</dd>
+            <dt>Debug Log</dt><dd>{escape(self.config.app.debug_log_path)}</dd>
+        </dl>
+        <button class="open-log" type="button" onclick="postAction('open_debug_log')">Open Debug Log</button>
+    </details>
+</section>
+</main>
 <script>
 let flagPreviewActive = false;
 let flagPreviewSession = 0;
+let flagPreviewLanguage = null;
+const flagAssets = {flag_assets};
+const flagThumbnails = {flag_thumbnails};
+const flagAssetBusy = {{en: false, fr: false}};
 
-function setFlagPreviewState(active, session) {{
-    flagPreviewActive = active;
+function postAction(action, extra = {{}}) {{
+    window.webkit.messageHandlers.saveHandler.postMessage({{action, session: flagPreviewSession, ...extra}});
+}}
+
+function showPane(pane, notify = true) {{
+    if (!['general', 'advanced'].includes(pane)) return;
+    for (const name of ['general', 'advanced']) {{
+        const selected = name === pane;
+        const tab = document.getElementById('tab-' + name);
+        tab.setAttribute('aria-selected', String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        document.getElementById('pane-' + name).hidden = !selected;
+    }}
+    window.scrollTo(0, 0);
+    if (notify) postAction('settings_pane_changed', {{pane}});
+}}
+
+document.querySelector('[role="tablist"]').addEventListener('keydown', (event) => {{
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const current = document.getElementById('tab-general').getAttribute('aria-selected') === 'true' ? 'general' : 'advanced';
+    const target = event.key === 'Home' ? 'general' : event.key === 'End' ? 'advanced' : current === 'general' ? 'advanced' : 'general';
+    showPane(target);
+    document.getElementById('tab-' + target).focus();
+}});
+showPane({selected_pane}, false);
+
+function setFlagPreviewState(active, session, language = null) {{
+    flagPreviewActive = Boolean(active) && document.getElementById('flag_overlay.enabled').checked;
     flagPreviewSession = session;
-    document.getElementById('flag-preview-link').textContent = active ? 'Hide flag' : 'Display flag';
+    if (['en', 'fr'].includes(language)) flagPreviewLanguage = language;
+    if (!flagPreviewActive) flagPreviewLanguage = null;
+    document.getElementById('flag-stop-test').hidden = !flagPreviewActive;
+}}
+
+function updateFlagControls(notify = true) {{
+    const enabled = document.getElementById('flag_overlay.enabled').checked;
+    document.getElementById('flag-appearance-controls').disabled = !enabled;
+    if (!enabled) {{
+        setFlagPreviewState(false, flagPreviewSession);
+        if (notify) postAction('flag_preview_toggle', {{active: false, values: flagPreviewValues()}});
+    }}
+}}
+
+function testFlag(language) {{
+    if (!['en', 'fr'].includes(language) || !document.getElementById('flag_overlay.enabled').checked) return;
+    setFlagPreviewState(true, flagPreviewSession, language);
+    postAction('flag_preview_toggle', {{active: true, language, values: flagPreviewValues()}});
+}}
+
+function stopFlagTest() {{
+    setFlagPreviewState(false, flagPreviewSession);
+    postAction('flag_preview_toggle', {{active: false, values: flagPreviewValues()}});
 }}
 
 function flagPreviewValues() {{
@@ -398,44 +481,60 @@ function flagPreviewValues() {{
         'flag_overlay.size_percent': document.getElementById('flag_overlay.size_percent').value,
         'flag_overlay.position': document.getElementById('flag_overlay.position').value,
         'flag_overlay.opacity_percent': document.getElementById('flag_overlay.opacity_percent').value,
+        'flag_overlay.duration_seconds': document.getElementById('flag_overlay.duration_seconds').value,
+        'flag_overlay.en_image': flagAssets.en,
+        'flag_overlay.fr_image': flagAssets.fr,
     }};
 }}
 
-function toggleFlagPreview() {{
-    setFlagPreviewState(!flagPreviewActive, flagPreviewSession);
-    window.webkit.messageHandlers.saveHandler.postMessage({{
-        action: 'flag_preview_toggle', active: flagPreviewActive,
-        session: flagPreviewSession, values: flagPreviewValues(),
-    }});
+function renderFlagAsset(lang) {{
+    if (!['en', 'fr'].includes(lang)) return;
+    const thumbnail = flagThumbnails[lang] || '';
+    const custom = Boolean(flagAssets[lang]);
+    const image = document.getElementById('flag-thumbnail-' + lang);
+    image.hidden = !custom || !thumbnail;
+    document.getElementById('flag-default-' + lang).hidden = custom && Boolean(thumbnail);
+    if (custom && thumbnail) image.src = thumbnail;
+    else image.removeAttribute('src');
+    document.getElementById('flag-image-status-' + lang).textContent = flagAssetBusy[lang]
+        ? 'Importing…' : custom ? thumbnail ? 'Custom image' : 'Unavailable; using default' : 'Default';
+}}
+
+function setFlagAsset(lang, identifier, thumbnail) {{
+    if (!['en', 'fr'].includes(lang)) return;
+    flagAssets[lang] = identifier || '';
+    flagThumbnails[lang] = thumbnail || '';
+    renderFlagAsset(lang);
+    updateFlagPreview();
+}}
+
+function setFlagAssetBusy(lang, busy) {{
+    if (!['en', 'fr'].includes(lang)) return;
+    flagAssetBusy[lang] = Boolean(busy);
+    for (const button of document.getElementById('flag-image-row-' + lang).querySelectorAll('button')) {{
+        button.disabled = flagAssetBusy[lang];
+    }}
+    renderFlagAsset(lang);
 }}
 
 function updateFlagPreview() {{
-    if (!flagPreviewActive) return;
-    window.webkit.messageHandlers.saveHandler.postMessage({{
-        action: 'flag_preview_update', session: flagPreviewSession, values: flagPreviewValues(),
-    }});
+    if (!flagPreviewActive || !document.getElementById('flag_overlay.enabled').checked) return;
+    postAction('flag_preview_update', {{language: flagPreviewLanguage, values: flagPreviewValues()}});
 }}
 
 function getFormValues() {{
     const getValue = (id) => {{
         const el = document.getElementById(id);
-        if (!el) {{
-            console.log('Element not found:', id);
-            return null;
-        }}
-        if (el.type === 'checkbox') {{
-            console.log('Checkbox', id, '=', el.checked);
-            return el.checked;
-        }}
-        console.log('Field', id, '=', el.value);
-        return el.value;
+        return el.type === 'checkbox' ? el.checked : el.value;
     }};
-    
     return {{
         'flag_overlay.enabled': getValue('flag_overlay.enabled'),
         'flag_overlay.size_percent': getValue('flag_overlay.size_percent'),
         'flag_overlay.position': getValue('flag_overlay.position'),
         'flag_overlay.opacity_percent': getValue('flag_overlay.opacity_percent'),
+        'flag_overlay.duration_seconds': getValue('flag_overlay.duration_seconds'),
+        'flag_overlay.en_image': flagAssets.en,
+        'flag_overlay.fr_image': flagAssets.fr,
         'detection.buffer_size': getValue('detection.buffer_size'),
         'detection.switch_threshold': getValue('detection.switch_threshold'),
         'detection.min_word_length': getValue('detection.min_word_length'),
@@ -444,8 +543,10 @@ function getFormValues() {{
         'frustration.enabled': getValue('frustration.enabled'),
     }};
 }}
+updateFlagControls(false);
+renderFlagAsset('en');
+renderFlagAsset('fr');
 </script>
-
 </body>
 </html>
 """
@@ -456,6 +557,8 @@ function getFormValues() {{
         enabled = bool(enabled)
         self.config.flag_overlay.enabled = enabled
         self._pending_flag_enabled = enabled
+        if not enabled:
+            self.stop_flag_preview()
         if self._webview_loaded:
             self._apply_pending_flag_enabled()
 
@@ -467,6 +570,7 @@ function getFormValues() {{
         script = (
             "document.getElementById('flag_overlay.enabled').checked = "
             + json.dumps(enabled)
+            + "; updateFlagControls(false);"
         )
         self.webview.evaluateJavaScript_completionHandler_(script, None)
         self._pending_flag_enabled = None
@@ -483,7 +587,7 @@ function getFormValues() {{
     @objc.python_method
     def _sync_flag_preview_link(self):
         if self._webview_loaded:
-            script = f"setFlagPreviewState({json.dumps(self._flag_preview_active)}, {self._preview_session})"
+            script = f"setFlagPreviewState({json.dumps(self._flag_preview_active)}, {self._preview_session}, {json.dumps(self._flag_preview_language)})"
             try:
                 self.webview.evaluateJavaScript_completionHandler_(script, None)
             except Exception:
@@ -494,6 +598,7 @@ function getFormValues() {{
     def _hide_flag_preview(self):
         was_active = self._flag_preview_active
         self._flag_preview_active = False
+        self._flag_preview_language = None
         if was_active and self.on_flag_preview is not None:
             try:
                 self.on_flag_preview(None)
@@ -508,6 +613,95 @@ function getFormValues() {{
         self._hide_flag_preview()
 
     @objc.python_method
+    def _set_asset_busy(self, lang, busy):
+        if busy:
+            self._asset_busy.add(lang)
+        else:
+            self._asset_busy.discard(lang)
+        self._save_button.setEnabled_(not self._asset_busy and not self._saving)
+        self.webview.evaluateJavaScript_completionHandler_(
+            f"setFlagAssetBusy({json.dumps(lang)}, {json.dumps(busy)})", None)
+
+    @objc.python_method
+    def _set_flag_asset(self, lang, identifier, thumbnail):
+        self._flag_assets[lang] = identifier
+        self._asset_thumbnails[lang] = thumbnail
+        self.webview.evaluateJavaScript_completionHandler_(
+            f"setFlagAsset({json.dumps(lang)}, {json.dumps(identifier)}, {json.dumps(thumbnail)})", None)
+
+    @objc.python_method
+    def _start_flag_import(self, lang, method, source):
+        if not self._window_open or self._saving:
+            return
+        self._asset_generation[lang] += 1
+        generation, session = self._asset_generation[lang], self._asset_session
+        self._set_asset_busy(lang, True)
+        if self._asset_executor is None:
+            self._asset_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='flag-import')
+        try:
+            future = self._asset_executor.submit(getattr(self._flag_asset_store, method), source)
+            future.add_done_callback(lambda result: AppHelper.callAfter(
+                self._finish_flag_import, lang, generation, session, result))
+        except Exception:
+            self._set_asset_busy(lang, False)
+            self._flag_import_error("The image import could not start. Please try again.")
+
+    @objc.python_method
+    def _finish_flag_import(self, lang, generation, session, future):
+        if (not self._window_open or self._saving or session != self._asset_session
+                or generation != self._asset_generation[lang]):
+            return
+        self._set_asset_busy(lang, False)
+        try:
+            asset = future.result()
+            self._set_flag_asset(lang, asset.asset_id, asset.thumbnail)
+        except Exception as error:
+            self._flag_import_error(str(error) if isinstance(error, ValueError)
+                                    else "The image could not be imported. Please try another file or URL.")
+
+    @objc.python_method
+    def _flag_import_error(self, message):
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Flag image could not be imported")
+        alert.setInformativeText_(message)
+        alert.runModal()
+
+    @objc.python_method
+    def _choose_flag_file(self, lang):
+        self.stop_flag_preview()
+        panel = NSOpenPanel.openPanel()
+        panel.setCanChooseFiles_(True)
+        panel.setCanChooseDirectories_(False)
+        panel.setAllowsMultipleSelection_(False)
+        panel.setAllowedFileTypes_(['png', 'jpg', 'jpeg', 'gif'])
+        session = self._asset_session
+        def selected(result):
+            if result == NSModalResponseOK and self._window_open and session == self._asset_session:
+                self._start_flag_import(lang, 'import_file', str(panel.URL().path()))
+        panel.beginSheetModalForWindow_completionHandler_(self.win, selected)
+
+    @objc.python_method
+    def _choose_flag_url(self, lang):
+        self.stop_flag_preview()
+        prompt = NSAlert.alloc().init()
+        prompt.setMessageText_("Import Flag from URL")
+        prompt.setInformativeText_("Enter a direct link to a PNG, JPG, or GIF image.")
+        field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 400, 24))
+        field.setPlaceholderString_("https://example.com/flag.png")
+        prompt.setAccessoryView_(field)
+        prompt.addButtonWithTitle_("Import")
+        prompt.addButtonWithTitle_("Cancel")
+        if prompt.runModal() == NSAlertFirstButtonReturn and self._window_open:
+            self._start_flag_import(lang, 'import_url', str(field.stringValue()).strip())
+
+    @objc.python_method
+    def _close_asset_imports(self):
+        self._asset_session += 1
+        if self._asset_executor is not None:
+            self._asset_executor.shutdown(wait=False, cancel_futures=True)
+            self._asset_executor = None
+
+    @objc.python_method
     def handle_save(self, data):
         """Handle live preview messages without changing or saving config."""
         if not self._window_open or self._saving:
@@ -517,16 +711,42 @@ function getFormValues() {{
             if data.get('session', self._preview_session) != self._preview_session:
                 return
             action = data.get('action')
+            if action == 'settings_pane_changed':
+                pane = data.get('pane')
+                if pane in ('general', 'advanced'):
+                    self._selected_pane = pane
+                return
+            if action in ('choose_flag_file', 'choose_flag_url', 'reset_flag_asset'):
+                lang = data.get('lang')
+                if lang not in ('en', 'fr') or lang in self._asset_busy:
+                    return
+                if action == 'choose_flag_file':
+                    self._choose_flag_file(lang)
+                elif action == 'choose_flag_url':
+                    self._choose_flag_url(lang)
+                else:
+                    self._asset_generation[lang] += 1
+                    self._set_flag_asset(lang, '', '')
+                return
+            if action == 'open_debug_log':
+                callback = getattr(self, 'on_open_log', None)
+                if callback is not None:
+                    callback()
+                return
             if action == 'flag_preview_toggle':
                 active = data.get('active', not self._flag_preview_active)
                 if not active:
-                    self._hide_flag_preview()
+                    self.stop_flag_preview()
                     return
             elif action == 'flag_preview_update':
                 if not self._flag_preview_active:
                     return
             else:
                 return
+            language = data.get('language', getattr(self, '_flag_preview_language', None))
+            if language is not None and language not in ('en', 'fr'):
+                return
+            self._flag_preview_language = language
             if self.on_flag_preview is None:
                 self._sync_flag_preview_link()
                 return
@@ -537,6 +757,16 @@ function getFormValues() {{
                     'flag_overlay.position', 'flag_overlay.opacity_percent',
                 )
             }
+            for lang in ('en', 'fr'):
+                key = f'flag_overlay.{lang}_image'
+                flag_values[key] = values.get(key, getattr(self.config.flag_overlay, f'{lang}_image', ''))
+            flag_values['flag_overlay.duration_seconds'] = values.get(
+                'flag_overlay.duration_seconds', getattr(self.config.flag_overlay, 'duration_seconds', 0.5))
+            if language is not None:
+                flag_values['preview_language'] = language
+            if not flag_values['flag_overlay.enabled']:
+                self.stop_flag_preview()
+                return
             # The app's ownership guard checks this before displaying a preview.
             self._flag_preview_active = True
             self.on_flag_preview(flag_values)
@@ -546,7 +776,7 @@ function getFormValues() {{
     
     def save_(self, _):
         """Save settings"""
-        if not self._window_open or self._saving:
+        if not self._window_open or self._saving or self._asset_busy:
             return
         self._saving = True
         self.stop_flag_preview()
@@ -569,6 +799,7 @@ function getFormValues() {{
             if self.on_save is None:
                 raise RuntimeError("Settings callback is not available")
             self.on_save(values)
+            self._close_asset_imports()
             self._window_open = False
             self.win.orderOut_(None)
         except Exception as exc:
@@ -583,17 +814,22 @@ function getFormValues() {{
     def cancel_(self, _):
         """Close without saving"""
         self._window_open = False
+        self._close_asset_imports()
         self.stop_flag_preview()
         self.win.orderOut_(None)
 
     def windowWillClose_(self, _notification):
         self._window_open = False
+        self._close_asset_imports()
         self.stop_flag_preview()
     
     def show(self):
         """Show window (non-modal)"""
         self._window_open = True
         self._saving = False
+        self._selected_pane = 'general'
+        if self._webview_loaded:
+            self.webview.evaluateJavaScript_completionHandler_("showPane('general', false)", None)
         NSRunningApplication.currentApplication().activateWithOptions_(
             NSApplicationActivateIgnoringOtherApps
         )

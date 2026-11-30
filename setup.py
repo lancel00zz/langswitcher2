@@ -80,6 +80,7 @@ OPTIONS = {
         'Foundation',
         'AppKit',
         'config',
+        'flag_assets',
         'version',
         'detectors',
         'detectors.language',

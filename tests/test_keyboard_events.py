@@ -80,6 +80,12 @@ class KeyboardEventTapTests(unittest.TestCase):
         event = object()
         self.assertIs(self.tap._handle_event(None, events.kCGEventKeyDown, event, None), event)
 
+    def test_only_explicit_composition_sentinel_suppresses_input(self):
+        self.tap.start()
+        self.callback.side_effect = None
+        self.callback.return_value = events.SUPPRESS_EVENT
+        self.assertIsNone(self.tap._handle_event(None, events.kCGEventKeyDown, object(), None))
+
     def test_callback_exception_passes_original_input_through(self):
         self.tap.start()
         self.callback.side_effect = RuntimeError("test failure")

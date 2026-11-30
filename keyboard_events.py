@@ -1,7 +1,8 @@
 """Deliver keyboard events through an active tap on the macOS main run loop.
 
 The callback can normalize the original event before returning it to the
-system. This wrapper never posts additional events or suppresses input.
+system, or explicitly consume a key used for pending accent composition.
+This wrapper never posts additional events.
 """
 
 import logging
@@ -33,6 +34,9 @@ from Quartz import (
 
 
 logger = logging.getLogger(__name__)
+
+# Explicit opt-in: an accidental None result must still pass input through.
+SUPPRESS_EVENT = object()
 
 
 class KeyboardEventTap:
@@ -184,6 +188,8 @@ class KeyboardEventTap:
                 CGEventTapEnable(self._tap, True)
                 return event
             result = self._callback(event_type, event)
+            if result is SUPPRESS_EVENT:
+                return None
             # Forgetting a return must never drop a user's real keystroke.
             return event if result is None else result
         except Exception:

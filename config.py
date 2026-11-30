@@ -6,12 +6,15 @@ Validated configuration with atomic persistence and legacy format support.
 
 import json
 import logging
+import math
 import tempfile
 from copy import deepcopy
 import pathlib
 import os
 from typing import Dict, Any, Tuple
 from dataclasses import dataclass, asdict
+
+from flag_assets import is_asset_id
 
 
 @dataclass
@@ -51,17 +54,28 @@ class FlagOverlayConfig:
     size_percent: int = 160
     position: str = 'center'
     opacity_percent: int = 50
+    en_image: str = ''
+    fr_image: str = ''
+    duration_seconds: float = 0.5
 
     def validate(self):
         if type(self.enabled) is not bool:
             raise ValueError('flag_overlay.enabled must be a boolean')
         for name, minimum, maximum in (
-                ('size_percent', 50, 250), ('opacity_percent', 20, 100)):
+                ('size_percent', 50, 400), ('opacity_percent', 20, 100)):
             value = getattr(self, name)
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f'flag_overlay.{name} must be an integer between {minimum} and {maximum}')
         if self.position not in ('center', 'top_left', 'top_right', 'bottom_left', 'bottom_right'):
             raise ValueError('flag_overlay.position must be center, top_left, top_right, bottom_left, or bottom_right')
+        for name in ('en_image', 'fr_image'):
+            value = getattr(self, name)
+            if not isinstance(value, str) or (value and not is_asset_id(value)):
+                raise ValueError(f'flag_overlay.{name} must identify an imported flag or use the default')
+        if (type(self.duration_seconds) not in (int, float)
+                or not math.isfinite(self.duration_seconds)
+                or not 0.1 <= self.duration_seconds <= 5):
+            raise ValueError('flag_overlay.duration_seconds must be between 0.1 and 5 seconds')
 
 
 def _overlay_integer(value, name):
@@ -74,6 +88,19 @@ def _overlay_integer(value, name):
         except ValueError:
             pass
     raise ValueError(f'{name} must be an integer')
+
+
+def _overlay_duration(value):
+    """Parse seconds without accepting booleans or non-finite numbers."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError('Flag display time must be between 0.1 and 5 seconds')
+    try:
+        result = float(value)
+    except ValueError:
+        raise ValueError('Flag display time must be between 0.1 and 5 seconds') from None
+    if not math.isfinite(result) or not 0.1 <= result <= 5:
+        raise ValueError('Flag display time must be between 0.1 and 5 seconds')
+    return result
 
 
 @dataclass
@@ -204,6 +231,11 @@ class Config:
                                 _overlay_integer(overlay[name], f'flag_overlay.{name}'))
                 if 'position' in overlay:
                     candidate.flag_overlay.position = overlay['position']
+                for name in ('en_image', 'fr_image'):
+                    if name in overlay:
+                        setattr(candidate.flag_overlay, name, overlay[name])
+                if 'duration_seconds' in overlay:
+                    candidate.flag_overlay.duration_seconds = _overlay_duration(overlay['duration_seconds'])
             if 'app' in data:
                 app = data['app']
                 if 'debug_log_path' in app:
@@ -231,6 +263,9 @@ class Config:
             'flag_overlay.size_percent': self.flag_overlay.size_percent,
             'flag_overlay.position': self.flag_overlay.position,
             'flag_overlay.opacity_percent': self.flag_overlay.opacity_percent,
+            'flag_overlay.en_image': self.flag_overlay.en_image,
+            'flag_overlay.fr_image': self.flag_overlay.fr_image,
+            'flag_overlay.duration_seconds': self.flag_overlay.duration_seconds,
         }
 
     def with_settings(self, values):
@@ -247,6 +282,11 @@ class Config:
                     raise ValueError(f"Invalid boolean for {key}")
             elif key in ('flag_overlay.size_percent', 'flag_overlay.opacity_percent'):
                 value = _overlay_integer(value, key)
+            elif key in ('flag_overlay.en_image', 'flag_overlay.fr_image'):
+                if not isinstance(value, str):
+                    raise ValueError(f'Invalid flag image for {key}')
+            elif key == 'flag_overlay.duration_seconds':
+                value = _overlay_duration(value)
             else:
                 value = type(old_value)(value)
             section, name = key.split('.')

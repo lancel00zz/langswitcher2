@@ -31,19 +31,37 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(Config(self.path).editable_values(), candidate.editable_values())
         self.assertEqual(json.loads(self.path.read_text())['flag_overlay'], {
             'enabled': False, 'size_percent': 200, 'position': 'bottom_left', 'opacity_percent': 75,
+            'en_image': '', 'fr_image': '',
+            'duration_seconds': 0.5,
         })
+
+    def test_imported_flag_choices_survive_restart_and_reject_unmanaged_paths(self):
+        values = self.config.editable_values()
+        values.update({'flag_overlay.en_image': 'a' * 64 + '.png',
+                       'flag_overlay.fr_image': 'b' * 64 + '.gif'})
+        candidate = self.config.with_settings(values)
+        self.assertEqual(self.config.flag_overlay.en_image, '')
+        candidate.save()
+        self.assertEqual(Config(self.path).flag_overlay, candidate.flag_overlay)
+        for invalid in ('/tmp/flag.png', '../flag.png', 'https://example.com/flag.png', None, True):
+            with self.subTest(invalid=invalid):
+                values['flag_overlay.en_image'] = invalid
+                with self.assertRaises(ValueError):
+                    self.config.with_settings(values)
+        self.assertEqual(self.config.flag_overlay.en_image, '')
 
     def test_flag_bounds_are_inclusive_and_all_positions_are_supported(self):
         for position in ('center', 'top_left', 'top_right', 'bottom_left', 'bottom_right'):
-            for size, opacity in ((50, 20), (250, 100)):
+            for size, opacity in ((50, 20), (400, 100)):
                 FlagOverlayConfig(True, size, position, opacity).validate()
 
     def test_invalid_flag_edits_cannot_mutate_or_persist(self):
         invalid = {
             'flag_overlay.enabled': (1, 'maybe'),
-            'flag_overlay.size_percent': (49, 251, 160.5, '160.5', True, float('nan'), float('inf')),
+            'flag_overlay.size_percent': (49, 401, 160.5, '160.5', True, float('nan'), float('inf')),
             'flag_overlay.opacity_percent': (19, 101, 50.5, '50.5', False, 'nan', 'inf'),
             'flag_overlay.position': ('middle', None),
+            'flag_overlay.duration_seconds': (0, 0.09, 5.1, True, None, 'nan', 'inf', float('nan')),
         }
         for key, values in invalid.items():
             for value in values:
@@ -62,6 +80,21 @@ class ConfigurationTests(unittest.TestCase):
                 self.path.write_text(json.dumps({'BUFFER_SIZE': 8, 'flag_overlay': overlay}))
                 loaded = Config(self.path)
                 self.assertEqual(loaded.editable_values(), self.config.editable_values())
+
+    def test_flag_duration_and_larger_size_survive_restart_with_old_default_preserved(self):
+        self.path.write_text(json.dumps({'flag_overlay': {'size_percent': 250}}))
+        self.assertEqual(Config(self.path).flag_overlay.duration_seconds, 0.5)
+        for duration in ('0.1', '1.7', '5'):
+            with self.subTest(duration=duration):
+                values = self.config.editable_values()
+                values.update({'flag_overlay.size_percent': '400',
+                               'flag_overlay.duration_seconds': duration})
+                candidate = self.config.with_settings(values)
+                candidate.save()
+                reloaded = Config(self.path)
+                self.assertEqual(reloaded.flag_overlay.size_percent, 400)
+                self.assertEqual(reloaded.flag_overlay.duration_seconds, float(duration))
+        self.assertEqual(self.config.flag_overlay.duration_seconds, 0.5)
 
     def test_legacy_timing_settings_cannot_restore_speed_limits(self):
         self.path.write_text(json.dumps({'schema_version': 1, 'frustration': {

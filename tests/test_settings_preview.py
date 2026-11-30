@@ -1,10 +1,12 @@
 """Preview ownership/lifecycle without opening a native Settings window."""
 
 import unittest
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from ui.settings import PrefsWindow
+from ui.settings import PrefsWindow, NSAlertFirstButtonReturn, NSModalResponseOK
+from flag_assets import ImportedFlag
 
 
 class SettingsPreviewTests(unittest.TestCase):
@@ -14,24 +16,35 @@ class SettingsPreviewTests(unittest.TestCase):
         self.window.on_save = Mock()
         self.window.on_flag_preview = Mock()
         self.window._flag_preview_active = False
+        self.window._flag_preview_language = None
         self.window._preview_session = 0
         self.window._window_open = True
         self.window._saving = False
         self.window._webview_loaded = True
+        self.window._asset_session = 0
+        self.window._asset_generation = {'en': 0, 'fr': 0}
+        self.window._asset_busy = set()
+        self.window._asset_executor = None
+        self.window._flag_assets = {'en': '', 'fr': ''}
+        self.window._asset_thumbnails = {'en': '', 'fr': ''}
+        self.window._save_button = Mock()
         self.window.webview = Mock()
         self.window.win = Mock()
         self.values = {
-            'flag_overlay.enabled': False,
+            'flag_overlay.enabled': True,
             'flag_overlay.size_percent': '180',
             'flag_overlay.position': 'bottom_right',
             'flag_overlay.opacity_percent': '70',
+            'flag_overlay.duration_seconds': 0.5,
+            'flag_overlay.en_image': '',
+            'flag_overlay.fr_image': '',
         }
 
     def message(self, action='flag_preview_toggle', **extra):
         return dict(action=action, session=self.window._preview_session,
                     values=self.values, **extra)
 
-    def test_explicit_preview_uses_unsaved_values_even_when_checkbox_is_off(self):
+    def test_preview_uses_draft_feature_choice_without_saving_it(self):
         observed_active = []
         self.window.on_flag_preview.side_effect = lambda _: observed_active.append(
             self.window.is_flag_preview_active())
@@ -40,6 +53,20 @@ class SettingsPreviewTests(unittest.TestCase):
         self.assertEqual(observed_active, [True])
         self.assertFalse(self.window.config.flag_overlay.enabled)
         self.window.on_save.assert_not_called()
+
+    def test_test_links_select_one_language_and_stop_rejects_late_updates(self):
+        self.window.handle_save(self.message(active=True, language='fr'))
+        expected = dict(self.values, preview_language='fr')
+        self.window.on_flag_preview.assert_called_once_with(expected)
+        old_update = self.message('flag_preview_update', language='fr')
+        self.window.handle_save(self.message(active=True, language='en'))
+        self.window.on_flag_preview.assert_called_with(dict(self.values, preview_language='en'))
+        self.window.handle_save(self.message(active=False))
+        self.window.on_flag_preview.assert_called_with(None)
+        self.window.on_flag_preview.reset_mock()
+        self.window.handle_save(old_update)
+        self.window.on_flag_preview.assert_not_called()
+        self.assertIsNone(self.window._flag_preview_language)
 
     def test_live_updates_require_active_preview_and_stale_messages_cannot_restart_it(self):
         self.window.handle_save(self.message('flag_preview_update'))
@@ -55,6 +82,34 @@ class SettingsPreviewTests(unittest.TestCase):
         self.window.handle_save(old_toggle)
         self.window.handle_save(self.message('flag_preview_update'))
         self.window.on_flag_preview.assert_not_called()
+        self.assertFalse(self.window.is_flag_preview_active())
+
+    def test_disabling_draft_feature_stops_preview_and_rejects_old_updates(self):
+        self.window.handle_save(self.message(active=True))
+        old_update = self.message('flag_preview_update')
+        old_update['values'] = dict(self.values)
+        self.values['flag_overlay.enabled'] = False
+        self.window.handle_save(self.message('flag_preview_update'))
+        self.window.on_flag_preview.assert_called_with(None)
+        self.assertFalse(self.window.is_flag_preview_active())
+        self.window.on_flag_preview.reset_mock()
+        self.window.handle_save(self.message(active=True))
+        self.window.on_flag_preview.assert_not_called()
+        self.values['flag_overlay.enabled'] = True
+        self.window.handle_save(self.message(active=True))
+        self.window.on_flag_preview.reset_mock()
+        self.window.handle_save(old_update)
+        self.window.on_flag_preview.assert_not_called()
+        self.assertTrue(self.window.is_flag_preview_active())
+
+    def test_menu_disabling_flags_stops_preview_and_updates_dependent_controls(self):
+        self.window.handle_save(self.message(active=True))
+        self.window.on_flag_preview.reset_mock()
+        self.window.set_flag_enabled(False)
+        self.window.on_flag_preview.assert_called_once_with(None)
+        script = self.window.webview.evaluateJavaScript_completionHandler_.call_args.args[0]
+        self.assertIn('checked = false', script)
+        self.assertIn('updateFlagControls(false)', script)
         self.assertFalse(self.window.is_flag_preview_active())
 
     def test_save_stops_before_async_form_read_and_failed_save_allows_new_preview(self):
@@ -91,6 +146,68 @@ class SettingsPreviewTests(unittest.TestCase):
                 self.window.on_flag_preview.assert_not_called()
                 self.window.on_save.assert_not_called()
                 self.assertFalse(self.window.is_flag_preview_active())
+
+    def test_open_debug_log_preserves_unsaved_preview_and_does_not_save(self):
+        self.window.on_open_log = Mock()
+        self.window.handle_save(self.message(active=True))
+        self.window.on_flag_preview.reset_mock()
+        self.window.handle_save(self.message('open_debug_log'))
+        self.window.on_open_log.assert_called_once_with()
+        self.window.on_flag_preview.assert_not_called()
+        self.window.on_save.assert_not_called()
+        self.assertTrue(self.window.is_flag_preview_active())
+
+    def test_show_always_returns_to_general_without_saving(self):
+        self.window._selected_pane = 'advanced'
+        with patch('ui.settings.NSRunningApplication'):
+            self.window.show()
+        self.assertEqual(self.window._selected_pane, 'general')
+        self.window.webview.evaluateJavaScript_completionHandler_.assert_called_with(
+            "showPane('general', false)", None)
+        self.window.on_save.assert_not_called()
+
+    def test_import_changes_draft_only_and_late_results_after_close_are_ignored(self):
+        future = Future()
+        identifier = 'a' * 64 + '.png'
+        future.set_result(ImportedFlag(identifier, 'data:image/png;base64,preview'))
+        self.window._asset_generation['en'] = 1
+        self.window._finish_flag_import('en', 0, 0, future)
+        self.assertEqual(self.window._flag_assets['en'], '')
+        self.window._finish_flag_import('en', 1, 0, future)
+        self.assertEqual(self.window._flag_assets['en'], identifier)
+        self.window.on_save.assert_not_called()
+        self.assertFalse(hasattr(self.window.config.flag_overlay, 'en_image'))
+        self.window.cancel_(None)
+        self.window.webview.reset_mock()
+        self.window._finish_flag_import('en', 1, 0, future)
+        self.window.webview.evaluateJavaScript_completionHandler_.assert_not_called()
+
+    def test_failed_import_preserves_previous_draft_choice(self):
+        old = 'b' * 64 + '.png'
+        self.window._flag_assets['en'] = old
+        future = Future()
+        future.set_exception(ValueError('Choose a PNG, JPEG, or GIF image.'))
+        with patch.object(PrefsWindow, '_flag_import_error') as show_error:
+            self.window._finish_flag_import('en', 0, 0, future)
+        show_error.assert_called_once()
+        self.assertEqual(self.window._flag_assets['en'], old)
+        self.window.on_save.assert_not_called()
+
+    def test_native_url_and_file_confirmation_use_their_own_response_codes(self):
+        with patch.object(PrefsWindow, '_start_flag_import') as start, \
+                patch('ui.settings.NSAlert') as alert, patch('ui.settings.NSTextField') as field:
+            alert.alloc.return_value.init.return_value.runModal.return_value = NSAlertFirstButtonReturn
+            field.alloc.return_value.initWithFrame_.return_value.stringValue.return_value = 'https://example.test/flag.png'
+            self.window._choose_flag_url('fr')
+            start.assert_called_once_with('fr', 'import_url', 'https://example.test/flag.png')
+        with patch.object(PrefsWindow, '_start_flag_import') as start, \
+                patch('ui.settings.NSOpenPanel') as panel:
+            picker = panel.openPanel.return_value
+            picker.URL.return_value.path.return_value = '/private/tmp/flag.png'
+            self.window._choose_flag_file('en')
+            complete = picker.beginSheetModalForWindow_completionHandler_.call_args.args[1]
+            complete(NSModalResponseOK)
+            start.assert_called_once_with('en', 'import_file', '/private/tmp/flag.png')
 
 
 if __name__ == '__main__':
