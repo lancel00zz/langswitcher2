@@ -15,10 +15,10 @@ from typing import Optional
 
 import rumps
 from pynput import keyboard
-from Cocoa import NSApplication, NSWorkspace
+from Cocoa import NSAlert, NSAlertSecondButtonReturn, NSApplication, NSWorkspace, NSURL
 
 from config import Config
-from version import __version__, __app_name__, __author__
+from version import __version__, __build__, __app_name__, __author__
 from detectors import LanguageDetector, FrustrationDetector
 from switchers import KeyboardSwitcher
 from switchers.input_observer import InputSourceObserver
@@ -88,19 +88,18 @@ class LangSwitcherApp(rumps.App):
         
         # Initialize icon
         icon_emoji = config.language.layouts[config.language.detection_langs[0]][1]
-        version_item = rumps.MenuItem(
-            f"{__app_name__} {__version__}",
-            callback=None  # Not clickable (greyed out)
-        )
-        
         super().__init__(
             name=__app_name__,
             icon=None,
             title=icon_emoji,
-            menu=["Pause LangSwitcher", "Show Keyboard Switch Flag", "Keyboard Access…", "Open Debug Console", "Settings…", "Quit", None, version_item],
+            menu=[
+                "Pause LangSwitcher", "Show Flag on Layout Change", None,
+                "Settings…", "macOS Keyboard Permissions…", None,
+                "About LangSwitcher", "Quit LangSwitcher",
+            ],
             quit_button=None
         )
-        self.menu["Show Keyboard Switch Flag"].state = int(config.flag_overlay.enabled)
+        self.menu["Show Flag on Layout Change"].state = int(config.flag_overlay.enabled)
         
         try:
             self.keyboard_switcher = KeyboardSwitcher(
@@ -175,7 +174,7 @@ class LangSwitcherApp(rumps.App):
             self._update_icon()
             return self._access_report
 
-    @rumps.clicked("Keyboard Access…")
+    @rumps.clicked("macOS Keyboard Permissions…")
     def open_keyboard_access(self, _):
         """Show the same recovery guide automatically and from the menu."""
         if self._closed:
@@ -220,7 +219,8 @@ class LangSwitcherApp(rumps.App):
     def _apply_flag_view_settings(self):
         """Apply saved visibility and appearance without touching layout selection."""
         self._layout_feedback_epoch += 1
-        self.menu["Show Keyboard Switch Flag"].state = int(self.config.flag_overlay.enabled)
+        self.menu["Show Flag on Layout Change"].state = int(self.config.flag_overlay.enabled)
+        self._update_icon()
         if self._layout_overlay is not None:
             try:
                 self._layout_overlay.configure(self.config.flag_overlay)
@@ -228,7 +228,7 @@ class LangSwitcherApp(rumps.App):
                 logging.exception("Could not apply keyboard switch flag settings")
 
     def _preview_flag_settings(self, owner, values):
-        """Display unsaved appearance in a separate, persistent preview."""
+        """Test either flag with the draft appearance and display duration."""
         if self._closed or owner is not getattr(self, 'prefs_window', None):
             return
         if values is None:
@@ -238,9 +238,12 @@ class LangSwitcherApp(rumps.App):
             return
         try:
             form_values = self.config.editable_values()
-            for name in ('size_percent', 'position', 'opacity_percent'):
+            for name in ('size_percent', 'position', 'opacity_percent', 'duration_seconds'):
                 key = 'flag_overlay.' + name
-                form_values[key] = values[key]
+                form_values[key] = values.get(key, getattr(self.config.flag_overlay, name))
+            for lang in ('en', 'fr'):
+                key = f'flag_overlay.{lang}_image'
+                form_values[key] = values.get(key, getattr(self.config.flag_overlay, f'{lang}_image', ''))
             # The explicit preview also works when automatic flags are off.
             form_values['flag_overlay.enabled'] = True
             appearance = self.config.with_settings(form_values).flag_overlay
@@ -251,19 +254,26 @@ class LangSwitcherApp(rumps.App):
                 if self._layout_overlay is not None:
                     self._layout_overlay.close()
             self._flag_preview_overlay.configure(appearance)
-            if self._flag_preview_overlay.show_preview(self.current_lang):
+            self._flag_preview_overlay.on_hide = lambda: self._flag_test_finished(owner)
+            language = values.get('preview_language', self.current_lang)
+            if self._flag_preview_overlay.show_language(language):
                 self._flag_preview_owner = owner
         except Exception:
             logging.exception("Could not display the keyboard switch flag preview")
+
+    def _flag_test_finished(self, owner):
+        if owner is self._flag_preview_owner:
+            owner.stop_flag_preview()
 
     def _stop_flag_preview(self, owner=None):
         if owner is not None and owner is not self._flag_preview_owner:
             return
         self._flag_preview_owner = None
         if self._flag_preview_overlay is not None:
+            self._flag_preview_overlay.on_hide = None
             self._flag_preview_overlay.close()
 
-    @rumps.clicked("Show Keyboard Switch Flag")
+    @rumps.clicked("Show Flag on Layout Change")
     def toggle_flag_view(self, _sender):
         """Persist the root-menu toggle without pausing keyboard detection."""
         try:
@@ -352,13 +362,13 @@ class LangSwitcherApp(rumps.App):
             logging.exception("Could not display the keyboard layout flag")
     
     def _update_icon(self):
-        """Update menu bar icon with pause indicator if paused"""
-        if not self._access_ready:
-            self.title = f"{self.base_icon}⚠️"
-        elif self.detecting:
-            self.title = self.base_icon
-        else:
-            self.title = f"{self.base_icon}⏸"  # Add pause symbol when paused
+        """Use the default menu flags, independently of custom on-screen images."""
+        self._icon_nsimage = None
+        delegate = getattr(self, '_nsapp', None)
+        if delegate is not None:
+            delegate.setStatusBarIcon()
+        suffix = '⚠️' if not self._access_ready else '' if self.detecting else '⏸'
+        self.title = f'{self.base_icon}{suffix}'
     
     def _open_debug_console(self):
         """Open Terminal with tail -f on log file"""
@@ -402,27 +412,43 @@ class LangSwitcherApp(rumps.App):
         # Update icon to show/hide pause indicator
         self._update_icon()
     
-    @rumps.clicked("Open Debug Console")
     def open_console(self, _):
         """Open Terminal with debug log"""
         self._open_debug_console()
-        rumps.notification(__app_name__, "", "Debug console opened")
+        rumps.notification(__app_name__, "", "Debug log opened")
     
-    @rumps.clicked("Settings…")
+    @rumps.clicked("Settings…", key=",")
     def settings(self, _):
         """Open settings window"""
         previous = getattr(self, 'prefs_window', None)
         if previous is not None:
-            previous.stop_flag_preview()
+            previous.cancel_(None)
             self._stop_flag_preview(previous)
-            previous.win.orderOut_(None)
         # Always create fresh window to get updated HTML/CSS
         self.prefs_window = PrefsWindow.alloc().initWithConfig_(self.config)
         self.prefs_window.on_save = self.apply_settings
+        self.prefs_window.on_open_log = lambda: self.open_console(None)
         self.prefs_window.on_flag_preview = lambda values, owner=self.prefs_window: self._preview_flag_settings(owner, values)
         self.prefs_window.show()
     
-    @rumps.clicked("Quit")
+    @rumps.clicked("About LangSwitcher")
+    def about(self, _):
+        """Show app information without adding technical rows to Settings."""
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(__app_name__)
+        alert.setInformativeText_(
+            f"Version {__version__}\nBuild {__build__}\n\nCreated by {__author__}"
+        )
+        alert.addButtonWithTitle_("OK")
+        alert.addButtonWithTitle_("View on GitHub")
+        alert.window().setTitle_("About LangSwitcher")
+        if alert.runModal() == NSAlertSecondButtonReturn:
+            NSWorkspace.sharedWorkspace().openURL_(
+                NSURL.URLWithString_("https://github.com/lancel00zz/langswitcher2")
+            )
+
+    @rumps.clicked("Quit LangSwitcher", key="q")
     def quit(self, _):
         """Quit application"""
         self.close()
@@ -433,6 +459,12 @@ class LangSwitcherApp(rumps.App):
         if self._closed:
             return
         self._closed = True
+        prefs = getattr(self, 'prefs_window', None)
+        if prefs is not None:
+            try:
+                prefs.cancel_(None)
+            except Exception:
+                logging.exception("Could not close Settings")
         self._flag_preview_owner = None
         self.detecting = False
         self._detection_requested = False

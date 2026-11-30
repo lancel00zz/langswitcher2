@@ -9,6 +9,10 @@ from ui import layout_overlay as overlay
 
 
 class FlagGeometryTests(unittest.TestCase):
+    def test_imported_image_fits_without_stretching(self):
+        self.assertEqual(overlay.fitted_image_rect((200, 100), 400, 240, 20), (20, 30, 360, 180))
+        self.assertEqual(overlay.fitted_image_rect((100, 200), 400, 240, 20), (150, 20, 100, 200))
+
     def test_position_respects_visible_frame_and_menu_dock_insets(self):
         self.assertEqual(overlay.centered_origin(((0, 60), (1440, 810))), (525, 348))
 
@@ -90,6 +94,26 @@ class OverlayLifecycleTests(unittest.TestCase):
         self.loop = self.loop_patch.start()
         self.addCleanup(self.loop_patch.stop)
 
+    def test_custom_flags_load_on_configuration_and_fall_back_when_unavailable(self):
+        image = Mock()
+        identifier = 'a' * 64 + '.png'
+        settings = SimpleNamespace(enabled=True, size_percent=160, position='center',
+                                   opacity_percent=50, en_image=identifier, fr_image='b' * 64 + '.gif')
+        with patch.object(overlay, 'load_flag_image', side_effect=lambda asset: image if asset == identifier else None) as load:
+            self.overlay.configure(settings)
+            self.assertEqual(load.call_count, 2)
+            self.overlay.show_preview('en')
+            self.assertIs(self.overlay._view.custom_image, image)
+            self.overlay.configure(settings)
+            self.overlay.show_language('en')
+            self.assertEqual(load.call_count, 2)
+            self.overlay.show_preview('fr')
+            self.assertIsNone(self.overlay._view.custom_image)
+            settings.en_image = ''
+            self.overlay.configure(settings)
+            self.overlay.show_preview('en')
+            self.assertIsNone(self.overlay._view.custom_image)
+
     def test_show_uses_one_shot_half_second_timer_in_common_modes(self):
         self.assertTrue(self.overlay.show_language('fr'))
         self.timer.timerWithTimeInterval_target_selector_userInfo_repeats_.assert_called_once_with(
@@ -107,6 +131,26 @@ class OverlayLifecycleTests(unittest.TestCase):
         self.assertAlmostEqual(height, 374.4)
         self.overlay._panel.orderFrontRegardless.assert_called_once_with()
         self.overlay._panel.makeKeyAndOrderFront_.assert_not_called()
+
+    def test_configured_duration_expires_once_and_ignores_old_or_explicit_close(self):
+        self.overlay.configure(SimpleNamespace(enabled=True, size_percent=400,
+                                               position='center', opacity_percent=50,
+                                               duration_seconds=1.7))
+        first, second = Mock(), Mock()
+        self.timer.timerWithTimeInterval_target_selector_userInfo_repeats_.side_effect = [first, second]
+        ended = self.overlay.on_hide = Mock()
+        self.overlay.show_language('en')
+        self.timer.timerWithTimeInterval_target_selector_userInfo_repeats_.assert_called_with(
+            1.7, self.overlay, 'hide:', None, False)
+        self.overlay.show_language('fr')
+        self.overlay.hide_(first)
+        ended.assert_not_called()
+        self.overlay.hide_(second)
+        self.overlay.hide_(second)
+        ended.assert_called_once_with()
+        self.assertFalse(self.overlay._visible)
+        self.overlay.close()
+        ended.assert_called_once_with()
 
     def test_rapid_changes_replace_flag_restart_timer_and_ignore_old_callback(self):
         first, second = Mock(), Mock()

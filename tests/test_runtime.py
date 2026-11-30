@@ -59,7 +59,7 @@ class RuntimeTests(unittest.TestCase):
         self.app._flag_preview_overlay = None
         self.app._flag_preview_owner = None
         self.app._layout_feedback_epoch = 0
-        self.app._menu = {'Show Keyboard Switch Flag': Mock()}
+        self.app._menu = {'Show Flag on Layout Change': Mock()}
         self.app.keyboard_switcher = Mock()
         self.app.keyboard_switcher.sync_state.return_value = 'en'
         self.app.keyboard_switcher.get_icon.return_value = 'flag'
@@ -110,7 +110,7 @@ class RuntimeTests(unittest.TestCase):
         self.app.toggle_flag_view(Mock())
         self.assertFalse(self.app.config.flag_overlay.enabled)
         self.assertFalse(Config(self.config.config_path).flag_overlay.enabled)
-        self.assertEqual(self.app.menu['Show Keyboard Switch Flag'].state, 0)
+        self.assertEqual(self.app.menu['Show Flag on Layout Change'].state, 0)
         self.app.prefs_window.set_flag_enabled.assert_called_once_with(False)
         self.assertTrue(self.app.detecting)
         self.assertIs(self.app.language_detector, language)
@@ -134,12 +134,16 @@ class RuntimeTests(unittest.TestCase):
         before = self.app.config.editable_values()
         values = dict(before)
         values.update({'flag_overlay.size_percent': '210', 'flag_overlay.position': 'bottom_right',
-                       'flag_overlay.opacity_percent': '75'})
+                       'flag_overlay.opacity_percent': '75',
+                       'flag_overlay.duration_seconds': 1.2,
+                       'flag_overlay.en_image': 'a' * 64 + '.png'})
         self.app._preview_flag_settings(owner, values)
         appearance = self.app._flag_preview_overlay.configure.call_args.args[0]
         self.assertEqual((appearance.enabled, appearance.size_percent, appearance.position,
                           appearance.opacity_percent), (True, 210, 'bottom_right', 75))
-        self.app._flag_preview_overlay.show_preview.assert_called_once_with('en')
+        self.assertEqual(appearance.en_image, 'a' * 64 + '.png')
+        self.assertEqual(appearance.duration_seconds, 1.2)
+        self.app._flag_preview_overlay.show_language.assert_called_once_with('en')
         self.assertEqual(self.app.config.editable_values(), before)
         self.assertFalse(self.config.config_path.exists())
         self.app._layout_overlay.close.assert_called_once()
@@ -151,6 +155,34 @@ class RuntimeTests(unittest.TestCase):
         self.app._flag_preview_overlay.close.assert_called_once()
         self.assertIsNone(self.app._flag_preview_owner)
 
+    def test_custom_images_do_not_replace_default_menu_flags_or_pause_indicator(self):
+        self.app.config.flag_overlay.en_image = 'a' * 64 + '.png'
+        self.app.base_icon = 'US'
+        self.app._icon_nsimage = Mock()
+        self.app._nsapp = Mock()
+        LangSwitcherApp._update_icon(self.app)
+        self.assertIsNone(self.app._icon_nsimage)
+        self.assertEqual(self.app.title, 'US')
+        self.app.detecting = False
+        LangSwitcherApp._update_icon(self.app)
+        self.assertIsNone(self.app._icon_nsimage)
+        self.assertEqual(self.app.title, 'US⏸')
+
+    def test_flag_test_selects_language_without_changing_keyboard_and_finishes_cleanly(self):
+        owner = Mock()
+        owner.is_flag_preview_active.return_value = True
+        self.app.prefs_window = owner
+        self.app._flag_preview_overlay = Mock()
+        values = self.config.editable_values()
+        values['preview_language'] = 'fr'
+        self.app._preview_flag_settings(owner, values)
+        self.app._flag_preview_overlay.show_language.assert_called_once_with('fr')
+        self.assertEqual(self.app.current_lang, 'en')
+        self.app.keyboard_switcher.toggle.assert_not_called()
+        self.app.keyboard_switcher.switch_to.assert_not_called()
+        self.app._flag_preview_overlay.on_hide()
+        owner.stop_flag_preview.assert_called_once_with()
+
     def test_late_preview_callbacks_cannot_reopen_or_close_another_settings_preview(self):
         owner, stale = Mock(), Mock()
         owner.is_flag_preview_active.return_value = False
@@ -159,7 +191,7 @@ class RuntimeTests(unittest.TestCase):
         values = self.config.editable_values()
         self.app._preview_flag_settings(owner, values)
         self.app._preview_flag_settings(stale, values)
-        self.app._flag_preview_overlay.show_preview.assert_not_called()
+        self.app._flag_preview_overlay.show_language.assert_not_called()
         self.app._flag_preview_owner = owner
         self.app._stop_flag_preview(stale)
         self.app._flag_preview_overlay.close.assert_not_called()

@@ -1,18 +1,27 @@
 """A brief, mouse-transparent native flag when the keyboard layout changes."""
 
 import math
+import logging
 import threading
 
 import objc
 from Cocoa import (
-    NSBackingStoreBuffered, NSBezierPath, NSColor,
-    NSMakeRect, NSObject, NSPanel, NSRunLoop, NSRunLoopCommonModes, NSScreen,
+    NSBackingStoreBuffered, NSBezierPath, NSColor, NSImage,
+    NSCompositingOperationSourceOver, NSCompositingOperationCopy, NSRectFillUsingOperation, NSData,
+    NSMakeRect, NSMakeSize, NSZeroRect, NSObject, NSPanel, NSRunLoop, NSRunLoopCommonModes, NSScreen,
     NSStatusWindowLevel, NSTimer, NSView, NSWindowAnimationBehaviorNone,
     NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowCollectionBehaviorFullScreenAuxiliary,
     NSWindowCollectionBehaviorIgnoresCycle,
     NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel,
 )
+from Quartz import (
+    CGImageSourceCreateWithData, CGImageSourceCreateThumbnailAtIndex,
+    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
+    kCGImageSourceShouldCacheImmediately, kCGImageSourceThumbnailMaxPixelSize,
+)
+
+from flag_assets import asset_path
 
 
 PANEL_SIZE = (390, 234)
@@ -22,6 +31,42 @@ DEFAULT_SIZE_PERCENT = 160
 SCREEN_MARGIN = 24
 DISPLAY_SECONDS = 0.5
 SUPPORTED_LANGUAGES = frozenset(("en", "fr"))
+
+
+def fitted_image_rect(image_size, width, height, padding):
+    """Fit an imported image without changing its aspect ratio."""
+    image_width, image_height = image_size
+    if image_width <= 0 or image_height <= 0:
+        return (0, 0, 0, 0)
+    scale = min(max(0, width - padding * 2) / image_width,
+                max(0, height - padding * 2) / image_height)
+    fitted_width, fitted_height = image_width * scale, image_height * scale
+    return ((width - fitted_width) / 2, (height - fitted_height) / 2,
+            fitted_width, fitted_height)
+
+
+def load_flag_image(identifier, max_pixel_size=4096):
+    """Read and decode the first frame during configuration, never while typing."""
+    try:
+        path = asset_path(identifier)
+        if not path.is_file() or path.stat().st_size > 10 * 1024 * 1024:
+            return None
+        data = NSData.dataWithContentsOfFile_(str(path))
+        if data is None:
+            return None
+        source = CGImageSourceCreateWithData(data, None)
+        if source is None:
+            return None
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, {
+            kCGImageSourceCreateThumbnailFromImageAlways: True,
+            kCGImageSourceCreateThumbnailWithTransform: True,
+            kCGImageSourceShouldCacheImmediately: True,
+            kCGImageSourceThumbnailMaxPixelSize: int(max_pixel_size),
+        })
+        return NSImage.alloc().initWithCGImage_size_(image, NSMakeSize(0, 0)) if image else None
+    except Exception:
+        logging.warning("Could not load an imported flag; using its default", exc_info=True)
+        return None
 
 
 def _frame_parts(visible_frame):
@@ -114,6 +159,16 @@ class _FlagView(NSView):
     def drawRect_(self, _dirty_rect):
         bounds = self.bounds()
         scale = bounds.size.width / PANEL_SIZE[0]
+        NSColor.clearColor().setFill()
+        NSRectFillUsingOperation(bounds, NSCompositingOperationCopy)
+        custom = getattr(self, "custom_image", None)
+        if custom is not None:
+            rect = fitted_image_rect(custom.size(), bounds.size.width, bounds.size.height,
+                                     FLAG_PADDING * scale)
+            custom.drawInRect_fromRect_operation_fraction_(
+                NSMakeRect(*rect), NSZeroRect, NSCompositingOperationSourceOver, 1,
+            )
+            return
         NSColor.windowBackgroundColor().colorWithAlphaComponent_(0.94).setFill()
         NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bounds, 16 * scale, 16 * scale).fill()
         for kind, color, geometry in flag_shapes(
@@ -132,7 +187,7 @@ class _FlagView(NSView):
 
 
 class LayoutOverlay(NSObject):
-    """Show a flag for half a second without activating or focusing a window."""
+    """Show a flag briefly without activating or focusing a window."""
 
     def init(self):
         self = objc.super(LayoutOverlay, self).init()
@@ -145,6 +200,10 @@ class LayoutOverlay(NSObject):
             self._size_percent = DEFAULT_SIZE_PERCENT
             self._position = 'center'
             self._opacity_percent = PANEL_OPACITY * 100
+            self._duration_seconds = DISPLAY_SECONDS
+            self.on_hide = None
+            self._custom_asset_ids = {lang: '' for lang in SUPPORTED_LANGUAGES}
+            self._custom_images = {lang: None for lang in SUPPORTED_LANGUAGES}
         return self
 
     @staticmethod
@@ -193,6 +252,14 @@ class LayoutOverlay(NSObject):
         self._size_percent = int(settings.size_percent)
         self._position = str(settings.position)
         self._opacity_percent = int(settings.opacity_percent)
+        self._duration_seconds = float(getattr(settings, 'duration_seconds', DISPLAY_SECONDS))
+        for lang in SUPPORTED_LANGUAGES:
+            identifier = getattr(settings, f'{lang}_image', '')
+            if identifier != self._custom_asset_ids[lang]:
+                self._custom_images[lang] = load_flag_image(identifier) if identifier else None
+                self._custom_asset_ids[lang] = identifier
+        if self._view is not None:
+            self._view.custom_image = self._custom_images.get(getattr(self._view, 'language', None))
         if not self._enabled:
             self.close()
         elif self._visible:
@@ -213,7 +280,7 @@ class LayoutOverlay(NSObject):
 
     @objc.python_method
     def show_language(self, lang):
-        """Show normal layout-change feedback for half a second."""
+        """Show normal layout-change feedback for the configured duration."""
         return self._show(lang, persistent=False)
 
     @objc.python_method
@@ -234,6 +301,7 @@ class LayoutOverlay(NSObject):
         self._cancel_timer()
         self._ensure_panel()
         self._view.language = lang
+        self._view.custom_image = self._custom_images[lang]
         self._apply_layout(screen.visibleFrame())
         # This orders across apps without changing the key/main window.
         # Never call makeKey/activate APIs for feedback while someone is typing.
@@ -241,7 +309,7 @@ class LayoutOverlay(NSObject):
         self._visible = True
         if not persistent:
             self._timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
-                DISPLAY_SECONDS, self, "hide:", None, False,
+                self._duration_seconds, self, "hide:", None, False,
             )
             NSRunLoop.mainRunLoop().addTimer_forMode_(self._timer, NSRunLoopCommonModes)
         return True
@@ -254,6 +322,11 @@ class LayoutOverlay(NSObject):
         self._visible = False
         if self._panel is not None:
             self._panel.orderOut_(None)
+        if self.on_hide is not None:
+            try:
+                self.on_hide()
+            except Exception:
+                logging.exception("Could not finish flag display feedback")
 
     @objc.python_method
     def close(self):

@@ -28,7 +28,7 @@ Prebuilt downloads are for **Apple silicon Macs**.
 
 1. Download the release ZIP, extract it, and move **LangSwitcher.app** into **Applications**.
 2. In **System Settings → Keyboard**, enable **U.S.** and **Canadian–CSA** input sources.
-3. Launch LangSwitcher and follow its **Keyboard Access…** guide.
+3. Launch LangSwitcher and follow its **macOS Keyboard Permissions…** guide.
 
 Quit the previous copy before updating.
 

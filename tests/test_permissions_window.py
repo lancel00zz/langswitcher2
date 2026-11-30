@@ -18,6 +18,22 @@ def report(ready=False, accessibility=False, input_monitoring=False):
 
 
 class PermissionWindowCopyTests(unittest.TestCase):
+    def test_compact_statuses_keep_grants_denials_and_unconfirmed_access_distinct(self):
+        for value, covered, text, tone in (
+                (True, False, "✓ Allowed", "allowed"),
+                (False, False, "! Not allowed", "denied"),
+                (None, False, "— Not confirmed", "unknown"),
+                (False, True, "— Not granted separately", "unknown")):
+            with self.subTest(value=value, covered=covered):
+                self.assertEqual(permissions.permission_indicator(value, covered=covered), (text, tone))
+        self.assertEqual(permissions.compact_summary(report(True, True, True)), "")
+        self.assertIn("enable LangSwitcher", permissions.compact_summary(report()))
+        self.assertIn("needs reconnecting", permissions.compact_summary(report(False, True, True)))
+        self.assertIn("could not be confirmed", permissions.compact_summary(report(False, None, None)))
+        failed = report(False, True, True)
+        failed.reason = "check_failed"
+        self.assertIn("check could not finish", permissions.compact_summary(failed))
+
     def test_os_27_uses_current_control_permission_name(self):
         self.assertEqual(permissions.control_permission_label(27), "Device Control and Data Access")
         self.assertEqual(permissions.control_permission_label(28), "Device Control and Data Access")
@@ -136,7 +152,7 @@ class PermissionWindowCopyTests(unittest.TestCase):
         self.assertIn("could not finish checking", copy["summary"])
         self.assertIn("Quit LangSwitcher", copy["steps"])
         self.assertIn("reopen the same copy", copy["steps"])
-        self.assertIn("Open Debug Console", copy["steps"])
+        self.assertIn("Settings → Advanced → Diagnostics → Open Debug Log", copy["steps"])
         self.assertIn("Keep your existing permission settings", copy["steps"])
         self.assertNotIn("minus", copy["steps"])
         self.assertNotIn("plus", copy["steps"])
@@ -171,13 +187,22 @@ class PermissionSettingsLinkTests(unittest.TestCase):
             workspace.sharedWorkspace.assert_not_called()
 
     def test_settings_callback_exception_has_friendly_recovery_message(self):
-        window = SimpleNamespace(_footer_field=Mock())
+        window = SimpleNamespace(_show_error=Mock())
         with patch.object(permissions, "open_permission_settings", side_effect=RuntimeError("native error")), \
                 self.assertLogs(permissions.logger, level="ERROR"):
             permissions.KeyboardAccessWindow._open_settings(window, "input_monitoring")
-        message = window._footer_field.setStringValue_.call_args.args[0]
+        message = window._show_error.call_args.args[0]
         self.assertIn("Open Privacy & Security", message)
         self.assertNotIn("native error", message)
+
+    def test_retry_error_remains_visible_and_reenables_check_button(self):
+        window = SimpleNamespace(_retry_button=Mock(), _show_error=Mock(),
+                                 on_retry=Mock(side_effect=RuntimeError("native error")))
+        with self.assertLogs(permissions.logger, level="ERROR"):
+            permissions.KeyboardAccessWindow.retry_(window, None)
+        self.assertEqual(window._retry_button.setEnabled_.call_args_list[0].args, (False,))
+        window._retry_button.setEnabled_.assert_called_with(True)
+        self.assertIn("Quit and reopen LangSwitcher", window._show_error.call_args.args[0])
 
 
 if __name__ == "__main__":
