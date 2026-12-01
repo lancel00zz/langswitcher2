@@ -469,6 +469,7 @@ class LangSwitcherApp(rumps.App):
         self.detecting = False
         self._detection_requested = False
         for resource, method in (
+            (self._permissions_window, 'dispose'),
             (self._input_source_observer, 'close'),
             (self._event_tap, 'stop'),
             (self.keyboard_switcher, 'close'),
