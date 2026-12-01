@@ -18,21 +18,48 @@ def report(ready=False, accessibility=False, input_monitoring=False):
 
 
 class PermissionWindowCopyTests(unittest.TestCase):
-    def test_compact_statuses_keep_grants_denials_and_unconfirmed_access_distinct(self):
-        for value, covered, text, tone in (
-                (True, False, "✓ Allowed", "allowed"),
-                (False, False, "! Not allowed", "denied"),
-                (None, False, "— Not confirmed", "unknown"),
-                (False, True, "— Not granted separately", "unknown")):
-            with self.subTest(value=value, covered=covered):
-                self.assertEqual(permissions.permission_indicator(value, covered=covered), (text, tone))
-        self.assertEqual(permissions.compact_summary(report(True, True, True)), "")
-        self.assertIn("enable LangSwitcher", permissions.compact_summary(report()))
-        self.assertIn("needs reconnecting", permissions.compact_summary(report(False, True, True)))
-        self.assertIn("could not be confirmed", permissions.compact_summary(report(False, None, None)))
-        failed = report(False, True, True)
-        failed.reason = "check_failed"
-        self.assertIn("check could not finish", permissions.compact_summary(failed))
+    def test_ready_rows_have_no_explanations(self):
+        rows = permissions.permission_rows(report(True, True, True), "/Applications/LangSwitcher.app")
+        self.assertEqual(rows, (("✓ Allowed", "allowed", ""),) * 2)
+
+    def test_only_the_missing_permission_has_a_repair_hint(self):
+        for accessibility, monitoring, failed_row in ((True, False, 0), (False, True, 1)):
+            with self.subTest(failed_row=failed_row):
+                rows = permissions.permission_rows(report(False, accessibility, monitoring), "/Applications/LangSwitcher.app")
+                self.assertEqual(rows[failed_row][:2], ("× To be fixed", "denied"))
+                self.assertIn("(−)", rows[failed_row][2])
+                self.assertIn("(+)", rows[failed_row][2])
+                self.assertLess(len(rows[failed_row][2]), 90)
+                self.assertEqual(rows[1 - failed_row], ("✓ Allowed", "allowed", ""))
+
+    def test_enabled_permissions_with_filtered_events_need_reconnecting(self):
+        current = report(False, True, True)
+        current.reason = "keyboard_events_filtered"
+        rows = permissions.permission_rows(current, "/Applications/LangSwitcher.app")
+        self.assertTrue(all(tone == "denied" and instruction for _, tone, instruction in rows))
+
+    def test_incomplete_checks_do_not_recommend_removing_permissions(self):
+        for reason in ("verification_unavailable", "check_failed"):
+            current = report(False, True, True)
+            current.reason = reason
+            for label, tone, instruction in permissions.permission_rows(current, "/Applications/LangSwitcher.app"):
+                self.assertEqual(tone, "unknown")
+                self.assertIn("Check Again", instruction)
+                self.assertNotIn("−", instruction)
+
+    def test_effective_access_does_not_require_a_separate_monitoring_grant(self):
+        rows = permissions.permission_rows(report(True, True, False), "/Applications/LangSwitcher.app")
+        self.assertEqual(rows[0], ("— Not needed", "unknown", ""))
+        self.assertEqual(rows[1], ("✓ Allowed", "allowed", ""))
+
+    def test_unknown_preflights_are_not_presented_as_permission_denials(self):
+        rows = permissions.permission_rows(report(False, None, None), "/Applications/LangSwitcher.app")
+        self.assertTrue(all(tone == "unknown" for _, tone, _ in rows))
+        self.assertTrue(all("−" not in instruction for _, _, instruction in rows))
+
+    def test_source_mode_directs_the_user_to_the_built_app(self):
+        rows = permissions.permission_rows(report(), None)
+        self.assertTrue(all("built LangSwitcher.app" in instruction for _, _, instruction in rows))
 
     def test_os_27_uses_current_control_permission_name(self):
         self.assertEqual(permissions.control_permission_label(27), "Device Control and Data Access")
@@ -71,93 +98,6 @@ class PermissionWindowCopyTests(unittest.TestCase):
             bundle.mainBundle.return_value.bundlePath.return_value = "/usr/local/bin"
             self.assertIsNone(permissions.running_application_path())
 
-    def test_unhealthy_copy_explains_remove_readd_enable_and_relaunch(self):
-        path = "/Applications/My Apps/LangSwitcher.app"
-        copy = permissions.window_copy(report(), path, "Device Control and Data Access")
-        self.assertIn("needs attention", copy["title"])
-        self.assertEqual(copy["location"], path)
-        self.assertIn("Input Monitoring and Device Control and Data Access", copy["steps"])
-        self.assertIn("In each list", copy["steps"])
-        self.assertIn("minus (−)", copy["steps"])
-        self.assertIn("plus (+)", copy["steps"])
-        self.assertIn("exact running app", copy["steps"])
-        self.assertIn("turn its switch on", copy["steps"])
-        self.assertIn("Quit LangSwitcher", copy["steps"])
-        self.assertIn("reopen that same app", copy["steps"])
-
-    def test_healthy_copy_does_not_recommend_resetting_working_permissions(self):
-        copy = permissions.window_copy(report(True, True, True), "/Applications/LangSwitcher.app", "Accessibility")
-        self.assertEqual(copy["title"], "Keyboard access is ready")
-        self.assertIn("No permission setup is needed", copy["summary"])
-        self.assertNotIn("plus (+)", copy["steps"])
-        self.assertIn("Only remove and re-add permissions when access needs attention", copy["steps"])
-
-    def test_unknown_preflights_are_not_presented_as_denials(self):
-        copy = permissions.window_copy(report(accessibility=None, input_monitoring=None), None, "Accessibility")
-        self.assertEqual(copy["statuses"], "Input Monitoring: Not confirmed\nAccessibility: Not confirmed")
-
-    def test_statuses_distinguish_allowed_from_not_allowed(self):
-        copy = permissions.window_copy(report(accessibility=True), None, "Accessibility")
-        self.assertEqual(copy["statuses"], "Input Monitoring: Not allowed\nAccessibility: Allowed")
-
-    def test_source_mode_has_separate_honest_recovery_steps(self):
-        copy = permissions.window_copy(report(), None, "Accessibility")
-        self.assertIn("Source mode (Python)", copy["location"])
-        self.assertIn("no packaged LangSwitcher.app is running", copy["location"])
-        self.assertIn("Quit this source or test copy", copy["steps"])
-        self.assertIn("Open the built LangSwitcher.app", copy["steps"])
-        self.assertNotIn("exact running app shown above", copy["steps"])
-
-    def test_technical_diagnostics_are_not_exposed_in_product_copy(self):
-        copy = permissions.window_copy(report(), "/Applications/LangSwitcher.app", "Accessibility")
-        rendered = " ".join(copy.values())
-        self.assertNotIn("7168", rendered)
-        self.assertNotIn("4096", rendered)
-        self.assertNotIn("mask", rendered)
-
-    def test_machine_reasons_have_friendly_explanations(self):
-        for reason in ("tap_missing", "keyboard_events_filtered", "tap_disabled", "verification_unavailable"):
-            current_report = report()
-            current_report.reason = reason
-            copy = permissions.window_copy(current_report, "/Applications/LangSwitcher.app", "Accessibility")
-            self.assertNotIn(reason, " ".join(copy.values()))
-            self.assertIn("Automatic switching is unavailable", copy["summary"])
-
-    def test_actual_keyboard_access_overrides_missing_separate_monitoring_grant(self):
-        copy = permissions.window_copy(report(True, True, False), "/Applications/LangSwitcher.app", "Accessibility")
-        self.assertEqual(copy["title"], "Keyboard access is ready")
-        self.assertIn("No permission setup is needed", copy["summary"])
-        self.assertIn("keyboard access is working", copy["statuses"])
-
-    def test_filtered_events_with_both_approvals_explain_stale_version_grant(self):
-        current_report = report(False, True, True)
-        current_report.reason = "keyboard_events_filtered"
-        copy = permissions.window_copy(current_report, "/Applications/LangSwitcher.app", "Accessibility")
-        self.assertIn("approval from an older app version", copy["summary"])
-        self.assertIn("even when both switches are on", copy["summary"])
-        self.assertIn("Remove and re-add this copy", copy["summary"])
-        self.assertNotIn("keyboard_events_filtered", copy["summary"])
-
-    def test_unexpected_error_reason_is_not_rendered_as_technical_copy(self):
-        current_report = report()
-        current_report.reason = "CFMachPortCreate failed: internal status 123"
-        copy = permissions.window_copy(current_report, None, "Accessibility")
-        self.assertNotIn("CFMachPort", " ".join(copy.values()))
-        self.assertIn("could not confirm keyboard access", copy["summary"])
-
-    def test_failed_check_recommends_relaunch_and_console_without_permission_reset(self):
-        current_report = report(False, True, True)
-        current_report.reason = "check_failed"
-        copy = permissions.window_copy(current_report, "/Applications/LangSwitcher.app", "Accessibility")
-        self.assertIn("could not finish checking", copy["summary"])
-        self.assertIn("Quit LangSwitcher", copy["steps"])
-        self.assertIn("reopen the same copy", copy["steps"])
-        self.assertIn("Settings → Advanced → Diagnostics → Open Debug Log", copy["steps"])
-        self.assertIn("Keep your existing permission settings", copy["steps"])
-        self.assertNotIn("minus", copy["steps"])
-        self.assertNotIn("plus", copy["steps"])
-        self.assertNotIn("re-add", copy["steps"])
-
 
 class PermissionSettingsLinkTests(unittest.TestCase):
     def test_both_buttons_open_exact_permission_panes(self):
@@ -194,6 +134,24 @@ class PermissionSettingsLinkTests(unittest.TestCase):
         message = window._show_error.call_args.args[0]
         self.assertIn("Open Privacy & Security", message)
         self.assertNotIn("native error", message)
+        self.assertFalse(window._recheck_on_return)
+
+    def test_settings_return_rechecks_once_only_while_the_guide_is_visible(self):
+        window = SimpleNamespace(_recheck_on_return=False, win=Mock(), retry_=Mock())
+        window.win.isVisible.return_value = True
+        def finish_retry(_):
+            window._recheck_on_return = False
+        window.retry_.side_effect = finish_retry
+        with patch.object(permissions, "open_permission_settings", return_value=True):
+            permissions.KeyboardAccessWindow._open_settings(window, "input_monitoring")
+        self.assertTrue(window._recheck_on_return)
+        permissions.KeyboardAccessWindow.applicationBecameActive_(window, None)
+        permissions.KeyboardAccessWindow.applicationBecameActive_(window, None)
+        window.retry_.assert_called_once_with(None)
+        window.win.isVisible.return_value = False
+        window._recheck_on_return = True
+        permissions.KeyboardAccessWindow.applicationBecameActive_(window, None)
+        window.retry_.assert_called_once()
 
     def test_retry_error_remains_visible_and_reenables_check_button(self):
         window = SimpleNamespace(_retry_button=Mock(), _show_error=Mock(),
@@ -203,7 +161,3 @@ class PermissionSettingsLinkTests(unittest.TestCase):
         self.assertEqual(window._retry_button.setEnabled_.call_args_list[0].args, (False,))
         window._retry_button.setEnabled_.assert_called_with(True)
         self.assertIn("Quit and reopen LangSwitcher", window._show_error.call_args.args[0])
-
-
-if __name__ == "__main__":
-    unittest.main()
