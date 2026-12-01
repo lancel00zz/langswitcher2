@@ -25,6 +25,7 @@ class SettingsPreviewTests(unittest.TestCase):
         self.window._asset_generation = {'en': 0, 'fr': 0}
         self.window._asset_busy = set()
         self.window._asset_executor = None
+        self.window._eligible_keys_popover = None
         self.window._flag_assets = {'en': '', 'fr': ''}
         self.window._asset_thumbnails = {'en': '', 'fr': ''}
         self.window._save_button = Mock()
@@ -165,6 +166,41 @@ class SettingsPreviewTests(unittest.TestCase):
         self.window.webview.evaluateJavaScript_completionHandler_.assert_called_with(
             "showPane('general', false)", None)
         self.window.on_save.assert_not_called()
+
+    def test_key_help_message_preserves_unsaved_settings_and_flag_preview(self):
+        self.window.handle_save(self.message(active=True))
+        self.window.on_flag_preview.reset_mock()
+        anchor = {'x': 30, 'y': 80, 'width': 160, 'height': 18}
+        with patch.object(PrefsWindow, '_show_eligible_keys') as show:
+            self.window.handle_save(self.message('show_eligible_keys', anchor=anchor))
+        show.assert_called_once_with(anchor)
+        self.window.on_save.assert_not_called()
+        self.window.on_flag_preview.assert_not_called()
+        self.assertTrue(self.window.is_flag_preview_active())
+
+    def test_closing_settings_dismisses_the_key_popover(self):
+        for close in (self.window.cancel_, self.window.windowWillClose_):
+            with self.subTest(close=close):
+                popover = Mock()
+                self.window._eligible_keys_popover = popover
+                close(None)
+                popover.performClose_.assert_called_once_with(None)
+                self.assertIsNone(self.window._eligible_keys_popover)
+
+    def test_key_popover_anchor_respects_the_webviews_coordinate_direction(self):
+        self.window.config.language = SimpleNamespace(layouts={'en': ('us', ''), 'fr': ('fr', '')})
+        self.window.webview.bounds.return_value.size.height = 600
+        for flipped, expected_y in ((True, 80), (False, 502)):
+            with self.subTest(flipped=flipped), \
+                    patch('ui.settings.eligible_key_pairs', return_value=((), ())), \
+                    patch('ui.settings.make_key_popover') as make:
+                self.window._eligible_keys_popover = None
+                self.window.webview.isFlipped.return_value = flipped
+                self.window._show_eligible_keys({'x': 30, 'y': 80, 'width': 160, 'height': 18})
+                rect, view, edge = make.return_value.showRelativeToRect_ofView_preferredEdge_.call_args.args
+                self.assertEqual(rect.origin.y, expected_y)
+                self.assertEqual(rect.origin.x, 30)
+                self.assertIs(view, self.window.webview)
 
     def test_import_changes_draft_only_and_late_results_after_close_are_ignored(self):
         future = Future()

@@ -6,6 +6,7 @@ Compact General and Advanced preferences with a temporary live flag preview.
 
 import json
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from PyObjCTools import AppHelper
@@ -23,6 +24,8 @@ from Cocoa import (
     NSApplicationActivateIgnoringOtherApps,
     NSObject,
     NSMakeRect,
+    NSMinYEdge,
+    NSMaxYEdge,
     NSWindowStyleMaskTitled,
     NSWindowStyleMaskClosable,
 )
@@ -31,6 +34,7 @@ from WebKit import WKWebView
 
 from config import Config
 from flag_assets import FlagAssetStore
+from ui.eligible_keys import eligible_key_pairs, make_key_popover
 from version import __app_name__
 
 
@@ -80,6 +84,7 @@ class PrefsWindow(NSObject):
         self._saving = False
         self._webview_loaded = False
         self._pending_flag_enabled = None
+        self._eligible_keys_popover = None
 
         # Create window
         WIDTH, HEIGHT = 560, 680
@@ -279,7 +284,8 @@ code {{ font: 11px ui-monospace, Menlo, monospace; }}
         <div class="row">
             <div class="label">
                 <label class="feature-title" for="frustration.enabled">Backspace Correction</label>
-                <p class="hint">Delete a mistaken key, then press the same key within 2.5 seconds<br>to switch layouts. For example: <code>/ → Backspace → / = é</code>.</p>
+                <p class="hint">Type a special key, press Backspace, then retype it within 2.5 seconds to switch layouts automatically. Example: <code>/ → Backspace → é</code>.</p>
+                <button class="test-link" type="button" aria-haspopup="dialog" onclick="showEligibleKeys(this)">see eligible special keys</button>
             </div>
             <input class="feature-switch" type="checkbox" role="switch" id="frustration.enabled" {'checked' if self.config.frustration.enabled else ''}>
         </div>
@@ -333,10 +339,8 @@ code {{ font: 11px ui-monospace, Menlo, monospace; }}
         </fieldset>
     </div>
     <div class="group">
-        <div class="row"><div class="label"><span class="feature-title">Flag Images</span>
-            <p class="hint">Used in the on-screen display. PNG, JPG, GIF.<br>
-            Recommended: PNG, around 3000 px wide (e.g. 3000 × 2000 px for a 3:2 flag).<br>
-            Keep the flag’s original proportions and trim empty borders.</p>
+        <div class="row"><div class="label"><span class="feature-title">Custom Flag Images</span>
+            <p class="hint">PNG, JPG, or GIF. Recommended size: 3000 × 2000 px.</p>
         </div></div>
         <fieldset class="flag-controls" id="flag-image-controls" aria-label="Flag images">
             <div class="row flag-image-row" id="flag-image-row-en">
@@ -372,28 +376,35 @@ code {{ font: 11px ui-monospace, Menlo, monospace; }}
 </section>
 <section id="pane-advanced" role="tabpanel" aria-labelledby="tab-advanced" hidden>
     <h2>Language Detection</h2>
+    <p class="helper">Controls when LangSwitcher automatically switches keyboard layouts.</p>
     <div class="group">
+        <input type="hidden" id="detection.buffer_size" value="{self.config.detection.buffer_size}">
         <div class="row">
-            <label class="label" for="detection.buffer_size">Detection History Size</label>
-            <input type="number" min="1" id="detection.buffer_size" value="{self.config.detection.buffer_size}">
-        </div>
-        <div class="row">
-            <label class="label" for="detection.switch_threshold">Detections Required to Switch</label>
+            <div class="label">
+                <label for="detection.switch_threshold">Detections Required to Switch</label>
+                <p class="hint">Clear detections needed in a row; unsure words are skipped.</p>
+            </div>
             <input type="number" min="1" id="detection.switch_threshold" value="{self.config.detection.switch_threshold}">
         </div>
         <div class="row">
-            <label class="label" for="detection.min_word_length">Minimum Word Length</label>
+            <div class="label">
+                <label for="detection.min_word_length">Minimum Word Length</label>
+                <p class="hint">Only analyse words with at least this many characters.</p>
+            </div>
             <input type="number" min="1" id="detection.min_word_length" value="{self.config.detection.min_word_length}">
         </div>
         <div class="row">
             <div class="label">
                 <label for="detection.model_confidence_threshold">Minimum Detection Confidence</label>
-                <p class="hint">From 0 to 1. Higher values require more certainty.</p>
+                <p class="hint">Minimum model score (0.65 = 65%); lower scores are ignored.</p>
             </div>
             <input type="number" min="0" max="1" step="0.01" id="detection.model_confidence_threshold" value="{self.config.detection.model_confidence_threshold}">
         </div>
         <div class="row">
-            <label class="label" for="detection.fallback_to_buffer_on_ambiguous">Use Recent Language When Uncertain</label>
+            <div class="label">
+                <label for="detection.fallback_to_buffer_on_ambiguous">Use Recent Language When Uncertain</label>
+                <p class="hint">Reuse the last detected language; unsure words don't count.</p>
+            </div>
             <input class="toggle" type="checkbox" id="detection.fallback_to_buffer_on_ambiguous" {'checked' if self.config.detection.fallback_to_buffer_on_ambiguous else ''}>
         </div>
     </div>
@@ -422,6 +433,11 @@ const flagAssetBusy = {{en: false, fr: false}};
 
 function postAction(action, extra = {{}}) {{
     window.webkit.messageHandlers.saveHandler.postMessage({{action, session: flagPreviewSession, ...extra}});
+}}
+
+function showEligibleKeys(link) {{
+    const rect = link.getBoundingClientRect();
+    postAction('show_eligible_keys', {{anchor: {{x: rect.x, y: rect.y, width: rect.width, height: rect.height}}}});
 }}
 
 function showPane(pane, notify = true) {{
@@ -535,7 +551,8 @@ function getFormValues() {{
         'flag_overlay.duration_seconds': getValue('flag_overlay.duration_seconds'),
         'flag_overlay.en_image': flagAssets.en,
         'flag_overlay.fr_image': flagAssets.fr,
-        'detection.buffer_size': getValue('detection.buffer_size'),
+        // Retain history capacity, expanding only for a higher switch count.
+        'detection.buffer_size': Math.max(Number(getValue('detection.buffer_size')), Number(getValue('detection.switch_threshold'))),
         'detection.switch_threshold': getValue('detection.switch_threshold'),
         'detection.min_word_length': getValue('detection.min_word_length'),
         'detection.model_confidence_threshold': getValue('detection.model_confidence_threshold'),
@@ -702,6 +719,38 @@ renderFlagAsset('fr');
             self._asset_executor = None
 
     @objc.python_method
+    def _close_eligible_keys(self):
+        popover = getattr(self, '_eligible_keys_popover', None)
+        if popover is not None:
+            popover.performClose_(None)
+            self._eligible_keys_popover = None
+
+    @objc.python_method
+    def _show_eligible_keys(self, anchor):
+        if self._eligible_keys_popover is not None and self._eligible_keys_popover.isShown():
+            self._close_eligible_keys()
+            return
+        try:
+            x, y, width, height = (float(anchor.get(key, default)) for key, default in
+                                   (('x', 0), ('y', 0), ('width', 180), ('height', 18)))
+            if not all(math.isfinite(value) for value in (x, y, width, height)):
+                return
+            groups = eligible_key_pairs(self.config.language.layouts)
+            self._eligible_keys_popover = make_key_popover(groups)
+            flipped = self.webview.isFlipped()
+            native_y = y if flipped else self.webview.bounds().size.height - y - height
+            rect = NSMakeRect(x, native_y, max(1, width), max(1, height))
+            self._eligible_keys_popover.showRelativeToRect_ofView_preferredEdge_(
+                rect, self.webview, NSMaxYEdge if flipped else NSMinYEdge)
+        except Exception:
+            logging.exception("Could not show eligible special keys")
+            self._close_eligible_keys()
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_("Special key list unavailable")
+            alert.setInformativeText_("Enable the U.S. and Canadian–CSA keyboard layouts, then try again.")
+            alert.runModal()
+
+    @objc.python_method
     def handle_save(self, data):
         """Handle live preview messages without changing or saving config."""
         if not self._window_open or self._saving:
@@ -711,9 +760,13 @@ renderFlagAsset('fr');
             if data.get('session', self._preview_session) != self._preview_session:
                 return
             action = data.get('action')
+            if action == 'show_eligible_keys':
+                self._show_eligible_keys(dict(data.get('anchor') or {}))
+                return
             if action == 'settings_pane_changed':
                 pane = data.get('pane')
                 if pane in ('general', 'advanced'):
+                    self._close_eligible_keys()
                     self._selected_pane = pane
                 return
             if action in ('choose_flag_file', 'choose_flag_url', 'reset_flag_asset'):
@@ -779,6 +832,7 @@ renderFlagAsset('fr');
         if not self._window_open or self._saving or self._asset_busy:
             return
         self._saving = True
+        self._close_eligible_keys()
         self.stop_flag_preview()
         # Get values from HTML form via JavaScript
         script = "JSON.stringify(getFormValues())"
@@ -813,18 +867,21 @@ renderFlagAsset('fr');
 
     def cancel_(self, _):
         """Close without saving"""
+        self._close_eligible_keys()
         self._window_open = False
         self._close_asset_imports()
         self.stop_flag_preview()
         self.win.orderOut_(None)
 
     def windowWillClose_(self, _notification):
+        self._close_eligible_keys()
         self._window_open = False
         self._close_asset_imports()
         self.stop_flag_preview()
     
     def show(self):
         """Show window (non-modal)"""
+        self._close_eligible_keys()
         self._window_open = True
         self._saving = False
         self._selected_pane = 'general'
